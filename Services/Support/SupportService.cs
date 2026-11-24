@@ -56,9 +56,12 @@ public sealed class SupportService : ISupportService
         await LockOwnedTransferAsync(userId, selectedBusinessProfileId, transferId, ct);
         var transfer = await OwnedTransfers(userId, selectedBusinessProfileId)
             .Include(x => x.Recipient)
+            .Include(x => x.BusinessBeneficiary)
             .FirstOrDefaultAsync(x => x.Id == transferId, ct)
             ?? throw new InvalidOperationException("Transfer not found or is not accessible to the authenticated user.");
-        if (!Enum.IsDefined(transfer.Status) ||
+        if (!Enum.IsDefined(transfer.Status))
+            throw new InvalidOperationException("The transfer status is not supported for reporting.");
+        if (!selectedBusinessProfileId.HasValue &&
             transfer.Status is TransferStatus.Cancelled or TransferStatus.Completed)
             throw new InvalidOperationException("Report is unavailable for cancelled or completed transfers. Use Dispute for a completed transfer.");
 

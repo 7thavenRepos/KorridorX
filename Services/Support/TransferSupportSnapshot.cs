@@ -19,8 +19,10 @@ public static class TransferSupportSnapshot
         static string Utc(DateTime at) =>
             DateTime.SpecifyKind(at, DateTimeKind.Utc).ToString("O", CultureInfo.InvariantCulture);
 
-        var recipient = transfer.Recipient is null ? "Recipient" :
-            $"{transfer.Recipient.FirstName} {transfer.Recipient.LastName}";
+        var recipient = transfer.BusinessProfileId.HasValue
+            ? transfer.BusinessBeneficiary?.Name ?? "Recipient"
+            : transfer.Recipient is null ? "Recipient" :
+                $"{transfer.Recipient.FirstName} {transfer.Recipient.LastName}";
         var feeCurrency = string.IsNullOrWhiteSpace(transfer.FeeCurrencyCode)
             ? transfer.SourceCurrencyCode : transfer.FeeCurrencyCode;
         var lines = new List<string> {

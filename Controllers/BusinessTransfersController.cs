@@ -1,6 +1,7 @@
 using KorridorX.Configuration;
 using System.Security.Claims;
 using KorridorX.Dtos.BusinessTransfers;
+using KorridorX.Dtos.Transfers;
 using KorridorX.Models.Enums;
 using KorridorX.Infrastructure;
 using KorridorX.Services.BusinessTransfers;
@@ -74,6 +75,24 @@ public class BusinessTransfersController : ControllerBase
     {
         var result = await _service.GetTransferAsync(GetUserId(), transferId, ct);
         return Ok(ApiResponses.Ok(result, "Business transfer retrieved successfully."));
+    }
+
+    [HttpGet("{transferId:guid}/receipt")]
+    public async Task<IActionResult> Receipt(Guid transferId, CancellationToken ct)
+    {
+        Response.Headers.CacheControl = "no-store";
+        var result = await _service.GetReceiptAsync(GetUserId(), transferId, ct);
+        return Ok(ApiResponses.Ok(result, "Business transfer receipt retrieved."));
+    }
+
+    [HttpPost("{transferId:guid}/cancel")]
+    public async Task<IActionResult> Cancel(
+        Guid transferId,
+        [FromBody] CancelTransferRequestDto request,
+        CancellationToken ct)
+    {
+        var result = await _service.CancelAsync(GetUserId(), transferId, request, ct);
+        return Ok(ApiResponses.Ok(result, "Business transfer cancelled."));
     }
 
     [HttpPost("{transferId:guid}/approve")]

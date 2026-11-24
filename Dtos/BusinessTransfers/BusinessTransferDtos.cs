@@ -82,7 +82,8 @@ public record BusinessTransferTimelineDto(
 public record BusinessTransferDetailsDto(
     BusinessTransferDto Transfer,
     IReadOnlyList<BusinessApprovalDto> Approvals,
-    IReadOnlyList<BusinessTransferTimelineDto> Timeline);
+    IReadOnlyList<BusinessTransferTimelineDto> Timeline,
+    bool CanCancel = false);
 
 public record BusinessTransferReportDto(
     int TotalTransfers,

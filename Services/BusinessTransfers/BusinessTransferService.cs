@@ -1,12 +1,15 @@
+using System.Data;
 using KorridorX.Data;
 using KorridorX.Dtos.BusinessTransfers;
 using KorridorX.Dtos.Fx;
+using KorridorX.Dtos.Transfers;
 using KorridorX.Extensions;
 using KorridorX.Infrastructure;
 using KorridorX.Models.BusinessBeneficiaries;
 using KorridorX.Models.BusinessTransfers;
 using KorridorX.Models.Enums;
 using KorridorX.Models.Fx;
+using KorridorX.Models.FinancialCore;
 using KorridorX.Models.Providers;
 using KorridorX.Models.Transfers;
 using KorridorX.Providers.Remittance;
@@ -19,6 +22,7 @@ using KorridorX.Services.Transfers;
 using KorridorX.Services.Compliance;
 using KorridorX.Services.Security;
 using KorridorX.Services.Fx;
+using KorridorX.Services.FinancialCore;
 using Microsoft.EntityFrameworkCore;
 
 namespace KorridorX.Services.BusinessTransfers;
@@ -38,6 +42,7 @@ public class BusinessTransferService : IBusinessTransferService
     private readonly IOutboundFundsRestrictionService _outboundFundsRestrictions;
     private readonly ILiveFxRateService _liveRates;
     private readonly IRemittanceProvider _remittanceProvider;
+    private readonly IFinancialReservationService _reservations;
 
     public BusinessTransferService(
         AppDbContext db,
@@ -52,7 +57,8 @@ public class BusinessTransferService : IBusinessTransferService
         ITransactionMonitoringService transactionMonitoringService,
         IOutboundFundsRestrictionService outboundFundsRestrictions,
         ILiveFxRateService liveRates,
-        IRemittanceProvider remittanceProvider)
+        IRemittanceProvider remittanceProvider,
+        IFinancialReservationService reservations)
     {
         _db = db;
         _accessService = accessService;
@@ -67,6 +73,7 @@ public class BusinessTransferService : IBusinessTransferService
         _outboundFundsRestrictions = outboundFundsRestrictions;
         _liveRates = liveRates;
         _remittanceProvider = remittanceProvider;
+        _reservations = reservations;
     }
 
     /// <summary>
@@ -440,7 +447,80 @@ public class BusinessTransferService : IBusinessTransferService
             .FirstOrDefaultAsync(x => x.Id == transferId, ct)
             ?? throw new InvalidOperationException("Business transfer not found.");
 
-        return await ToDetailsDtoAsync(transfer, ct);
+        var canCancel = access.HasPermission(BusinessPermission.CreateTransfers) &&
+            (await GetCancellationStateAsync(transfer, tracking: false, ct)).CanCancel;
+        return await ToDetailsDtoAsync(transfer, canCancel, ct);
+    }
+
+    public async Task<TransferReceiptDto> GetReceiptAsync(
+        Guid userId, Guid transferId, CancellationToken ct = default)
+    {
+        var access = await _accessService.EnsurePermissionAsync(userId, BusinessPermission.ViewTransfers, ct);
+        var transfer = await BusinessTransferQuery(access.BusinessProfileId)
+            .AsNoTracking()
+            .Include(x => x.BusinessProfile)
+            .FirstOrDefaultAsync(x => x.Id == transferId, ct)
+            ?? throw new InvalidOperationException("Business transfer not found.");
+        return BusinessTransferReceiptBuilder.Build(transfer);
+    }
+
+    public async Task<BusinessTransferDetailsDto> CancelAsync(
+        Guid userId, Guid transferId, CancelTransferRequestDto request, CancellationToken ct = default)
+    {
+        // Check both permissions before any transaction or mutation, including
+        // retries. The returned details must be readable by the same actor.
+        var access = await _accessService.EnsurePermissionAsync(
+            userId, BusinessPermission.CreateTransfers | BusinessPermission.ViewTransfers, ct);
+        var reason = string.IsNullOrWhiteSpace(request.Reason)
+            ? "Cancelled by an authorized business user before processing."
+            : request.Reason.Trim();
+        if (reason.Length > 1000)
+            throw new InvalidOperationException("Cancellation reason must be 1000 characters or fewer.");
+
+        await using var transaction = await _db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+        try
+        {
+            // Payout dispatch claims Processing by updating this same row before
+            // any provider POST. Whichever transaction wins makes the other stop.
+            var transfer = await _db.Transfers.FromSqlInterpolated(
+                $"SELECT * FROM \"Transfers\" WHERE \"Id\" = {transferId} AND \"BusinessProfileId\" = {access.BusinessProfileId} AND NOT \"IsDeleted\" FOR UPDATE")
+                .SingleOrDefaultAsync(ct)
+                ?? throw new InvalidOperationException("Business transfer not found.");
+
+            if (transfer.Status != TransferStatus.Cancelled)
+            {
+                var state = await GetCancellationStateAsync(transfer, tracking: true, ct);
+                if (!state.CanCancel)
+                    throw new InvalidOperationException(
+                        "This transfer has entered processing or needs review and can no longer be cancelled here. Refresh its details or report a problem.");
+
+                if (state.Reservation is not null)
+                    await _reservations.ReleaseAsync(
+                        state.Reservation.Id, transfer.TotalPayableAmount, reason, userId, ct);
+
+                _transferStatusService.ApplyTransition(transfer, TransferStatus.Cancelled,
+                    new TransferStatusTransitionContext(
+                        Source: "Business", Reason: reason, ChangedByUserId: userId,
+                        EventType: "TRANSFER_CANCELLED", Title: "Transfer cancelled",
+                        Description: state.Reservation is null
+                            ? "The business transfer was cancelled before processing."
+                            : "The business transfer was cancelled before processing. Its reserved amount and fee are available in the business wallet again."));
+                await _db.SaveChangesAsync(ct);
+            }
+            await transaction.CommitAsync(ct);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            await transaction.RollbackAsync(CancellationToken.None);
+            throw new InvalidOperationException(
+                "The transfer or wallet changed during cancellation. Refresh its details and try again.");
+        }
+        catch
+        {
+            await transaction.RollbackAsync(CancellationToken.None);
+            throw;
+        }
+        return await GetTransferAsync(userId, transferId, ct);
     }
 
     public async Task<PagedResult<BusinessTransferDto>> GetTransfersAsync(
@@ -697,7 +777,23 @@ public class BusinessTransferService : IBusinessTransferService
             .Include(x => x.TimelineEvents)
             .Where(x => x.BusinessProfileId == businessProfileId && !x.IsDeleted);
 
-    private async Task<BusinessTransferDetailsDto> ToDetailsDtoAsync(Transfer transfer, CancellationToken ct)
+    private async Task<(bool CanCancel, FinancialReservation? Reservation)> GetCancellationStateAsync(
+        Transfer transfer, bool tracking, CancellationToken ct)
+    {
+        var hasPayout = await _db.Payouts.AsNoTracking().AnyAsync(x => x.TransferId == transfer.Id, ct);
+        var hasReceivedCollection = await _db.Collections.AsNoTracking().AnyAsync(x =>
+            x.TransferId == transfer.Id &&
+            (x.ConfirmedAt.HasValue || x.RefundInitiatedAt.HasValue || x.RefundedAt.HasValue ||
+             x.Status == CollectionStatus.Successful || x.Status == CollectionStatus.RefundPending ||
+             x.Status == CollectionStatus.Refunded || x.Status == CollectionStatus.RefundFailed), ct);
+        var query = _db.FinancialReservations.Include(x => x.FinancialAccount)
+            .Where(x => x.RelatedEntityType == nameof(Transfer) && x.RelatedEntityId == transfer.Id);
+        var reservations = await (tracking ? query : query.AsNoTracking()).ToListAsync(ct);
+        return (BusinessTransferCancellationPolicy.CanCancel(transfer, reservations, hasPayout, hasReceivedCollection),
+            reservations.Count == 1 ? reservations[0] : null);
+    }
+
+    private async Task<BusinessTransferDetailsDto> ToDetailsDtoAsync(Transfer transfer, bool canCancel, CancellationToken ct)
     {
         var approvals = await _db.BusinessApprovals.AsNoTracking()
             .Where(x => x.TransferId == transfer.Id)
@@ -710,7 +806,8 @@ public class BusinessTransferService : IBusinessTransferService
             approvals,
             transfer.TimelineEvents.OrderBy(x => x.OccurredAt)
                 .Select(x => new BusinessTransferTimelineDto(x.EventType, x.Title, x.Description, x.OccurredAt))
-                .ToList());
+                .ToList(),
+            canCancel);
     }
 
     private static BusinessTransferDto ToDto(Transfer x) =>
