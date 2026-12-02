@@ -28,6 +28,7 @@ public class KycService : IKycService
         "image/png"
     };
 
+    private readonly KorridorX.Configuration.SignaOptions _signaOptions;
     private readonly AppDbContext _db;
     private readonly IProviderCustomerService _providerCustomerService;
     private readonly IRemittanceProvider _provider;
@@ -35,8 +36,10 @@ public class KycService : IKycService
     public KycService(
         AppDbContext db,
         IProviderCustomerService providerCustomerService,
-        IRemittanceProvider provider)
+        IRemittanceProvider provider,
+        Microsoft.Extensions.Options.IOptions<KorridorX.Configuration.SignaOptions>? signaOptions = null)
     {
+        _signaOptions = signaOptions?.Value ?? new();
         _db = db;
         _providerCustomerService = providerCustomerService;
         _provider = provider;
@@ -91,7 +94,18 @@ public class KycService : IKycService
 
         // Unique index on CustomerProfile.UserId is still authoritative. If an
         // older record was soft-deleted it must be reviewed, not recreated.
+        await using var profileTransaction = _signaOptions.IsEnabled ? await _db.Database.BeginTransactionAsync(ct) : null;
         var profile = await _db.CustomerProfiles.SingleOrDefaultAsync(x => x.UserId == userId, ct);
+        if (_signaOptions.IsEnabled && profile is not null)
+        {
+            var profileKey = $"korridorx:signa-profile:{profile.Id:D}";
+            await _db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({profileKey}, 0))", ct);
+            _db.Entry(profile).State = EntityState.Detached;
+            profile = await _db.CustomerProfiles.SingleOrDefaultAsync(x => x.UserId == userId, ct);
+        }
+        if (_signaOptions.IsEnabled && profile is not null && await _db.SignaVerificationAttempts.AsNoTracking()
+                .AnyAsync(x => x.CustomerProfileId == profile.Id && x.IsCurrent && !x.IsDeleted, ct))
+            throw new InvalidOperationException("Continue the existing personal verification before changing identity details.");
         var created = profile is null;
         if (profile?.IsDeleted == true)
             throw new InvalidOperationException("A previous individual profile requires compliance review before reuse.");
@@ -136,6 +150,7 @@ public class KycService : IKycService
             MetadataJson = "{\"separateIndividualKyc\":true,\"consumerProfileLinked\":false}"
         });
         await _db.SaveChangesAsync(ct);
+        if (profileTransaction is not null) await profileTransaction.CommitAsync(ct);
 
         return new PrimaryOwnerPersonalKycProfileDto(profile.Id, profile.CountryCode,
             profile.KycStatus, true);
@@ -156,6 +171,24 @@ public class KycService : IKycService
         if (profile.CustomerType != CustomerType.Individual)
         {
             throw new InvalidOperationException("This KYC flow currently supports individual customers only.");
+        }
+
+        await using var enrollmentTransaction = _signaOptions.IsEnabled ? await _db.Database.BeginTransactionAsync(ct) : null;
+        if (enrollmentTransaction is not null)
+        {
+            var profileKey = $"korridorx:signa-profile:{profile.Id:D}";
+            await _db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({profileKey}, 0))", ct);
+            var activeApplicationId = await _db.SignaVerificationAttempts.AsNoTracking()
+                .Where(x => x.CustomerProfileId == profile.Id && x.IsCurrent && !x.IsDeleted)
+                .Select(x => (Guid?)x.KycApplicationId).FirstOrDefaultAsync(ct);
+            if (activeApplicationId.HasValue)
+            {
+                var active = await _db.KycApplications.Include(x => x.Documents)
+                    .SingleOrDefaultAsync(x => x.Id == activeApplicationId.Value && !x.IsDeleted, ct)
+                    ?? throw new InvalidOperationException("The current verification requires review.");
+                await enrollmentTransaction.CommitAsync(ct);
+                return ToApplicationDto(active);
+            }
         }
 
         var kycProfile = await _db.KycProfiles
@@ -185,6 +218,7 @@ public class KycService : IKycService
         {
             if (current?.Status == KycStatus.Approved)
             {
+                if (enrollmentTransaction is not null) await enrollmentTransaction.CommitAsync(ct);
                 return ToApplicationDto(current);
             }
 
@@ -207,6 +241,7 @@ public class KycService : IKycService
         }
 
         await _db.SaveChangesAsync(ct);
+        if (enrollmentTransaction is not null) await enrollmentTransaction.CommitAsync(ct);
         return ToApplicationDto(current);
     }
 
@@ -253,6 +288,7 @@ public class KycService : IKycService
         CancellationToken ct = default)
     {
         var application = await GetOwnedApplicationAsync(userId, applicationId, true, ct);
+        await EnsureNoCurrentSignaAsync(applicationId, ct);
         EnsureEditable(application);
 
         var idType = request.IdType.Trim().ToLowerInvariant();
@@ -337,6 +373,7 @@ public class KycService : IKycService
         // call. Provider token/audit work can save through the same scoped DbContext,
         // and the request can spend meaningful time outside our process.
         var snapshot = await GetOwnedApplicationAsync(userId, applicationId, false, ct);
+        await EnsureNoCurrentSignaAsync(applicationId, ct);
         EnsureEditable(snapshot);
 
         if (string.IsNullOrWhiteSpace(snapshot.ProviderApplicationId))
@@ -382,6 +419,7 @@ public class KycService : IKycService
             _db.ChangeTracker.Clear();
 
             var application = await GetOwnedApplicationAsync(userId, applicationId, true, ct);
+        await EnsureNoCurrentSignaAsync(applicationId, ct);
             EnsureEditable(application);
 
             if (!string.Equals(
@@ -473,6 +511,7 @@ public class KycService : IKycService
             _db.ChangeTracker.Clear();
 
             var application = await GetOwnedApplicationAsync(userId, applicationId, true, ct);
+        await EnsureNoCurrentSignaAsync(applicationId, ct);
             EnsureEditable(application);
 
             var document = application.Documents.FirstOrDefault(x =>
@@ -518,6 +557,7 @@ public class KycService : IKycService
         CancellationToken ct = default)
     {
         var application = await GetOwnedApplicationAsync(userId, applicationId, true, ct);
+        await EnsureNoCurrentSignaAsync(applicationId, ct);
         EnsureEditable(application);
 
         if (string.IsNullOrWhiteSpace(application.ProviderApplicationId))
@@ -590,6 +630,13 @@ public class KycService : IKycService
 
         await _db.SaveChangesAsync(ct);
         return ToApplicationDto(application);
+    }
+
+    private Task EnsureNoCurrentSignaAsync(Guid applicationId, CancellationToken ct)
+    {
+        if (_signaOptions.IsEnabled)
+            throw new InvalidOperationException("Use hosted verification while Signa is enabled; legacy identity and document mutations are disabled.");
+        return Task.CompletedTask;
     }
 
     private async Task<KycApplication> GetOwnedApplicationAsync(

@@ -70,10 +70,33 @@ public class BlaaizTokenService : IBlaaizTokenService
     public Task<string> GetFeeReadAccessTokenAsync(CancellationToken ct = default) =>
         GetScopedReadAccessTokenAsync(FeeReadScope, "FeeRead", "withdrawal fee previews", ct);
 
+    public Task<string> GetSignaReadAccessTokenAsync(CancellationToken ct = default) =>
+        GetScopedReadAccessTokenAsync("compliance-kyc:read", "SignaRead", "Signa session reads", ct);
+
+    public Task<string> GetSignaCreateAccessTokenAsync(CancellationToken ct = default) =>
+        GetScopedReadAccessTokenAsync("compliance-kyc:create", "SignaCreate", "Signa session creation", ct);
+
+    public Task<string> GetSignaCancelAccessTokenAsync(CancellationToken ct = default) =>
+        GetScopedReadAccessTokenAsync("compliance-kyc:cancel", "SignaCancel", "Signa cancellation", ct);
+
+    public Task<string> GetSignaPiiReadAccessTokenAsync(CancellationToken ct = default) =>
+        GetScopedReadAccessTokenAsync("compliance-kyc:pii:read", "SignaPiiRead", "Signa evidence reads", ct);
+
+    public Task<string> GetSignaCustomerAssociationAccessTokenAsync(CancellationToken ct = default) =>
+        GetScopedReadAccessTokenAsync("customer:write compliance-kyc:pii:read", "SignaAssociate", "Signa customer association", ct);
+
+    public Task<string> GetSignaCustomerReadAccessTokenAsync(CancellationToken ct = default) =>
+        GetScopedReadAccessTokenAsync("customer:read", "SignaCustomerRead", "Signa customer reads", ct);
+
+    private static string NormalizeScopeSet(string scope) => string.Join(" ", scope
+        .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .Distinct(StringComparer.Ordinal).OrderBy(x => x, StringComparer.Ordinal));
+
     private async Task<string> GetScopedReadAccessTokenAsync(string scope, string cacheCategory,
         string purpose, CancellationToken ct)
     {
         EnsureEnabled();
+        scope = NormalizeScopeSet(scope);
         var connection = CaptureInteracReadConnection(purpose);
         // Capture credentials/endpoints once so rotation cannot put a new connection's token under an old key.
         var identity = JsonSerializer.Serialize(new[]
@@ -173,7 +196,7 @@ public class BlaaizTokenService : IBlaaizTokenService
 
             if (token is null || string.IsNullOrWhiteSpace(token.AccessToken) || token.ExpiresIn <= 0 ||
                 !string.Equals(token.TokenType, "Bearer", StringComparison.OrdinalIgnoreCase) ||
-                (token.Scope is not null && !string.Equals(token.Scope.Trim(), scope, StringComparison.Ordinal)))
+                (token.Scope is not null && !string.Equals(NormalizeScopeSet(token.Scope), scope, StringComparison.Ordinal)))
             {
                 var message = $"Blaaiz returned an invalid OAuth response for the {scope} scope.";
                 var safeResponse = JsonSerializer.Serialize(new { message });

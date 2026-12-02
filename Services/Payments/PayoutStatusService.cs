@@ -3,6 +3,13 @@ using KorridorX.Models.Payments;
 using KorridorX.Services.Transfers;
 using KorridorX.Services.BusinessFunding;
 using KorridorX.Services.Wallets;
+using KorridorX.Data;
+using KorridorX.Services.Compliance;
+using KorridorX.Models.Audit;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
+using System.Text.Json;
+using KorridorX.Models.EmbeddedFinance;
 
 namespace KorridorX.Services.Payments;
 
@@ -22,6 +29,8 @@ public class PayoutStatusService : IPayoutStatusService
     private readonly ITransferStatusService _transferStatusService;
     private readonly IBusinessFundingService _businessFundingService;
     private readonly IConsumerTransferFundingService _consumerFunding;
+    private readonly AppDbContext? _db;
+    private readonly IComplianceDailyLimitService _dailyLimits;
 
     public PayoutStatusService(
         ITransferStatusService transferStatusService,
@@ -31,6 +40,16 @@ public class PayoutStatusService : IPayoutStatusService
         _transferStatusService = transferStatusService;
         _businessFundingService = businessFundingService;
         _consumerFunding = consumerFunding;
+        _dailyLimits = DisabledDailyLimitService.Instance;
+    }
+
+    public PayoutStatusService(AppDbContext db, ITransferStatusService transferStatusService,
+        IBusinessFundingService businessFundingService, IConsumerTransferFundingService consumerFunding,
+        IComplianceDailyLimitService dailyLimits)
+        : this(transferStatusService, businessFundingService, consumerFunding)
+    {
+        _db = db ?? throw new ArgumentNullException(nameof(db));
+        _dailyLimits = dailyLimits ?? throw new ArgumentNullException(nameof(dailyLimits));
     }
 
     public bool CanTransition(PayoutStatus currentStatus, PayoutStatus newStatus)
@@ -49,6 +68,199 @@ public class PayoutStatusService : IPayoutStatusService
         PayoutStatus newStatus,
         PayoutStatusTransitionContext context,
         PayoutAttempt? attempt = null)
+    {
+        ArgumentNullException.ThrowIfNull(payout);
+        if (_dailyLimits.IsEnabled || attempt?.ComplianceDailyLimitReservationId is not null ||
+            payout.Attempts.Any(x => x.ComplianceDailyLimitReservationId is not null) ||
+            _db is not null && _db.PayoutAttempts.IgnoreQueryFilters().AsNoTracking().Any(x => x.PayoutId == payout.Id && x.ComplianceDailyLimitReservationId != null))
+            throw new InvalidOperationException("Budgeted payouts require the atomic asynchronous settlement path.");
+        return ApplyTransitionCore(payout, newStatus, context, attempt);
+    }
+
+    public async Task<bool> ApplyTransitionAsync(Payout payout, PayoutStatus newStatus,
+        PayoutStatusTransitionContext context, PayoutAttempt? attempt = null, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(payout);
+        ArgumentNullException.ThrowIfNull(context);
+        if (_db is null)
+        {
+            if (_dailyLimits.IsEnabled || attempt?.ComplianceDailyLimitReservationId is not null ||
+                payout.Attempts.Any(x => x.ComplianceDailyLimitReservationId is not null))
+                throw new InvalidOperationException("Budgeted payout settlement requires a database-backed service.");
+            return ApplyTransitionCore(payout, newStatus, context, attempt);
+        }
+        var ownsTransaction = _db.Database.CurrentTransaction is null;
+        await using var transaction = ownsTransaction ? await _db.Database.BeginTransactionAsync(ct) : null;
+        var active = _db.Database.CurrentTransaction!;
+        var savepoint = "payout_settle_" + Guid.NewGuid().ToString("N");
+        if (!ownsTransaction) await active.CreateSavepointAsync(savepoint, ct);
+        var snapshot = _db.ChangeTracker.Entries().Select(entry => new TrackedSnapshot(entry.Entity,
+            entry.State, entry.CurrentValues.Clone(), entry.OriginalValues.Clone())).ToList();
+        try
+        {
+            await LockCapacityContextAsync(payout, attempt, ct);
+            // Serialize all outcomes/retries for this payout before deciding which provider attempt owns the result.
+            if (payout.TransferId is { } transferId)
+                await _db.Database.ExecuteSqlInterpolatedAsync($"SELECT 1 FROM \"Transfers\" WHERE \"Id\" = {transferId} FOR UPDATE", ct);
+            await _db.Database.ExecuteSqlInterpolatedAsync($"SELECT 1 FROM \"Payouts\" WHERE \"Id\" = {payout.Id} FOR UPDATE", ct);
+            if (_db.Entry(payout).State == EntityState.Unchanged) await _db.Entry(payout).ReloadAsync(ct);
+            if (payout.Transfer is not null && _db.Entry(payout.Transfer).State == EntityState.Unchanged)
+                await _db.Entry(payout.Transfer).ReloadAsync(ct);
+            if (attempt is not null && _db.Entry(attempt).State == EntityState.Unchanged) await _db.Entry(attempt).ReloadAsync(ct);
+            if (attempt is not null && attempt.PayoutId != payout.Id)
+                throw new InvalidOperationException("The provider attempt does not belong to this payout.");
+
+            var budgeted = attempt?.ComplianceDailyLimitReservationId is not null ||
+                await _db.PayoutAttempts.IgnoreQueryFilters().AsNoTracking().AnyAsync(x => x.PayoutId == payout.Id && x.ComplianceDailyLimitReservationId != null, ct);
+            var remittance = payout.Purpose == PaymentOperationPurpose.Remittance;
+            var standalone = payout.Purpose == PaymentOperationPurpose.Withdrawal && payout.ContextEntityType == nameof(BusinessCustomer) &&
+                payout.ContextEntityId is not null;
+            var budgetedDomain = remittance || standalone;
+            var terminal = newStatus is PayoutStatus.Successful or PayoutStatus.Failed or PayoutStatus.Reversed;
+            if (budgetedDomain && (_dailyLimits.IsEnabled || budgeted) && attempt is null)
+                throw new InvalidOperationException("The exact payout attempt is required for compliance settlement.");
+            if (budgetedDomain && terminal && (_dailyLimits.IsEnabled || budgeted) && !context.IsAuthoritativeProviderOutcome)
+                throw new InvalidOperationException("A confirmed provider outcome is required for compliance settlement.");
+            if (attempt?.ProviderResponseId is { Length: > 0 } previousId && context.ProviderPayoutId is { Length: > 0 } observedId &&
+                !string.Equals(previousId, observedId, StringComparison.Ordinal))
+                throw new InvalidOperationException("The result belongs to a different provider attempt.");
+            if (attempt?.Status == ProviderRequestStatus.Successful && newStatus == PayoutStatus.Failed)
+                throw new InvalidOperationException("A failed outcome contradicts an already successful provider attempt and requires review.");
+
+            var latestId = attempt is null ? (Guid?)null : await _db.PayoutAttempts.IgnoreQueryFilters().AsNoTracking()
+                .Where(x => x.PayoutId == payout.Id).OrderByDescending(x => x.AttemptedAt).ThenByDescending(x => x.Id)
+                .Select(x => (Guid?)x.Id).FirstOrDefaultAsync(ct);
+            var superseded = attempt is not null && latestId.HasValue && latestId != attempt.Id;
+            var transitionAllowed = CanTransition(payout.Status, newStatus);
+            var mayRestoreReleasedExecution = budgetedDomain && context.IsAuthoritativeProviderOutcome && budgeted &&
+                newStatus is PayoutStatus.Successful or PayoutStatus.Reversed;
+            if (!superseded && !transitionAllowed && !mayRestoreReleasedExecution)
+                throw new InvalidOperationException($"Payout cannot move from '{payout.Status}' to '{newStatus}'.");
+
+            var requiresReview = superseded && newStatus is PayoutStatus.Successful or PayoutStatus.Reversed;
+            if (budgetedDomain && terminal && (budgeted || _dailyLimits.IsEnabled))
+            {
+                var receipt = attempt?.ComplianceDailyLimitReservationId
+                    ?? throw new InvalidOperationException("The payout attempt has no accepted daily-capacity receipt.");
+                var binding = await _db.ComplianceDailyLimitReservations.IgnoreQueryFilters().AsNoTracking()
+                    .SingleOrDefaultAsync(x => x.Id == receipt, ct);
+                var expectedType = remittance ? ComplianceDailyLimitOperationType.Transfer : ComplianceDailyLimitOperationType.EmbeddedPayout;
+                var expectedOperation = remittance ? payout.TransferId : payout.Id;
+                var expectedPrincipal = remittance ? payout.Transfer?.SourceAmount : payout.Amount;
+                var expectedCurrency = remittance ? payout.Transfer?.SourceCurrencyCode : payout.CurrencyCode;
+                if (binding is null || binding.OperationType != expectedType || binding.OperationId != expectedOperation ||
+                    binding.SourcePrincipal != expectedPrincipal ||
+                    !string.Equals(binding.SourceCurrencyCode, expectedCurrency, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("The payout attempt capacity receipt does not match its transfer.");
+                var usage = await _db.ComplianceDailyLimitUsages.IgnoreQueryFilters().AsNoTracking().SingleAsync(x => x.Id == binding.UsageId, ct);
+                ComplianceDailyLimitSubjectKey expectedSubject;
+                if (remittance) expectedSubject = ComplianceDailyLimitTransferPolicy.Subject(payout.Transfer!);
+                else
+                {
+                    var tenant = await _db.BusinessCustomers.IgnoreQueryFilters().AsNoTracking().Where(x => x.Id == payout.ContextEntityId)
+                        .Select(x => (Guid?)x.BusinessProfileId).SingleOrDefaultAsync(ct)
+                        ?? throw new InvalidOperationException("The embedded payout customer relationship requires review.");
+                    expectedSubject = new(ComplianceDailyLimitSubjectType.BusinessCustomer, payout.ContextEntityId!.Value, tenant);
+                }
+                if (usage.SubjectType != expectedSubject.SubjectType || usage.SubjectId != expectedSubject.SubjectId ||
+                    usage.TenantBusinessProfileId != expectedSubject.TenantBusinessProfileId)
+                    throw new InvalidOperationException("The payout attempt capacity receipt belongs to a different financial subject.");
+                if (newStatus is PayoutStatus.Successful or PayoutStatus.Reversed)
+                {
+                    var consumed = await _dailyLimits.ConsumeAsync(receipt, context.ChangedByUserId, ct);
+                    requiresReview |= consumed.RequiresOperationalReview;
+                }
+                else await _dailyLimits.ReleaseAsync(receipt, "The provider confirmed that the payout failed before execution.", context.ChangedByUserId, ct);
+            }
+            if (!superseded && !transitionAllowed && !requiresReview)
+                throw new InvalidOperationException($"Payout cannot move from '{payout.Status}' to '{newStatus}'.");
+            bool changed;
+            if (superseded || requiresReview)
+            {
+                // A prior provider attempt can update its own evidence/capacity, never the current retry's wallet or transfer.
+                ApplyAttemptDetails(attempt, newStatus, context);
+                changed = false;
+            }
+            else
+            {
+                if (context.IsAuthoritativeProviderOutcome && payout.Transfer is { } transfer &&
+                    transfer.IsOperationalHold && transfer.OperationalHoldReason == CanonicalPayoutOutcomePolicy.UnknownHoldReason)
+                {
+                    transfer.IsOperationalHold = false;
+                    transfer.OperationalHoldReason = null;
+                }
+                changed = ApplyTransitionCore(payout, newStatus, context, attempt);
+            }
+
+            if (requiresReview)
+            {
+                if (payout.Transfer is not null)
+                {
+                    payout.Transfer.IsOperationalHold = true;
+                    payout.Transfer.OperationalHoldReason = "A prior payout outcome requires operations review before further money movement.";
+                }
+                var receiptId = attempt?.ComplianceDailyLimitReservationId;
+                _db.AuditLogs.Add(new AuditLog
+                {
+                    UserId = context.ChangedByUserId, Category = "Compliance", Action = "PAYOUT_PRIOR_ATTEMPT_OUTCOME_REVIEW",
+                    EntityName = nameof(Payout), EntityId = payout.Id.ToString("D"),
+                    MetadataJson = JsonSerializer.Serialize(new { AttemptId = attempt?.Id, ReservationId = receiptId, Outcome = newStatus.ToString() })
+                });
+            }
+            if (ownsTransaction)
+            {
+                await _db.SaveChangesAsync(ct);
+                await transaction!.CommitAsync(ct);
+            }
+            else await active.ReleaseSavepointAsync(savepoint, ct);
+            return changed;
+        }
+        catch
+        {
+            if (ownsTransaction) await transaction!.RollbackAsync(CancellationToken.None);
+            else await active.RollbackToSavepointAsync(savepoint, CancellationToken.None);
+            RestoreSnapshot(snapshot);
+            throw;
+        }
+    }
+
+    private async Task LockCapacityContextAsync(Payout payout, PayoutAttempt? attempt, CancellationToken ct)
+    {
+        if (!_dailyLimits.IsEnabled && attempt?.ComplianceDailyLimitReservationId is null &&
+            !await _db!.PayoutAttempts.IgnoreQueryFilters().AsNoTracking().AnyAsync(x => x.PayoutId == payout.Id && x.ComplianceDailyLimitReservationId != null, ct)) return;
+        if (payout.Purpose == PaymentOperationPurpose.Remittance && payout.Transfer is { } transfer)
+            await _dailyLimits.FindReservationAsync(ComplianceDailyLimitOperationType.Transfer, transfer.Id,
+                ComplianceDailyLimitTransferPolicy.Subject(transfer), transfer.SourceCurrencyCode, transfer.SourceAmount, ct);
+        else if (payout.Purpose == PaymentOperationPurpose.Withdrawal && payout.ContextEntityType == nameof(BusinessCustomer) && payout.ContextEntityId is { } customerId)
+        {
+            var tenant = await _db!.BusinessCustomers.IgnoreQueryFilters().AsNoTracking().Where(x => x.Id == customerId)
+                .Select(x => (Guid?)x.BusinessProfileId).SingleOrDefaultAsync(ct)
+                ?? throw new InvalidOperationException("The embedded payout financial subject requires review.");
+            await _dailyLimits.FindReservationAsync(ComplianceDailyLimitOperationType.EmbeddedPayout, payout.Id,
+                new(ComplianceDailyLimitSubjectType.BusinessCustomer, customerId, tenant), payout.CurrencyCode, payout.Amount, ct);
+        }
+    }
+
+    private void RestoreSnapshot(IReadOnlyList<TrackedSnapshot> snapshot)
+    {
+        var originals = snapshot.Select(x => x.Entity).ToHashSet(ReferenceEqualityComparer.Instance);
+        foreach (var entry in _db!.ChangeTracker.Entries().ToList())
+            if (!originals.Contains(entry.Entity)) entry.State = EntityState.Detached;
+        foreach (var saved in snapshot)
+        {
+            var entry = _db.Entry(saved.Entity);
+            entry.CurrentValues.SetValues(saved.Values);
+            entry.OriginalValues.SetValues(saved.Originals);
+            entry.State = saved.State;
+        }
+    }
+
+    private sealed record TrackedSnapshot(object Entity, EntityState State,
+        Microsoft.EntityFrameworkCore.ChangeTracking.PropertyValues Values,
+        Microsoft.EntityFrameworkCore.ChangeTracking.PropertyValues Originals);
+
+    private bool ApplyTransitionCore(Payout payout, PayoutStatus newStatus,
+        PayoutStatusTransitionContext context, PayoutAttempt? attempt)
     {
         ArgumentNullException.ThrowIfNull(payout);
         ArgumentNullException.ThrowIfNull(context);

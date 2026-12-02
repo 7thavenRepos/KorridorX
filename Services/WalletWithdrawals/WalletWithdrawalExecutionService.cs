@@ -36,6 +36,7 @@ public sealed class WalletWithdrawalExecutionService : IWalletWithdrawalExecutio
     private readonly IProviderWalletResolver _wallets;
     private readonly PaymentChannelService _channels;
     private readonly IFinancialReservationService _reservations;
+    private readonly IComplianceDailyLimitService _dailyLimits;
     private readonly INotificationQueueService _notifications;
     private readonly IAuditService _audit;
     private readonly IDataProtector _accounts;
@@ -49,7 +50,8 @@ public sealed class WalletWithdrawalExecutionService : IWalletWithdrawalExecutio
         IComplianceGateService compliance,
         IOutboundFundsRestrictionService restrictions,
         IProviderWalletResolver wallets, PaymentChannelService channels,
-        IFinancialReservationService reservations, INotificationQueueService notifications,
+        IFinancialReservationService reservations, IComplianceDailyLimitService dailyLimits,
+        INotificationQueueService notifications,
         IAuditService audit, IDataProtectionProvider dataProtection,
         IOptions<WalletWithdrawalProcessingOptions> settings, IOptions<BlaaizOptions> blaaizSettings,
         IHostEnvironment environment, ILogger<WalletWithdrawalExecutionService> logger)
@@ -58,10 +60,23 @@ public sealed class WalletWithdrawalExecutionService : IWalletWithdrawalExecutio
         _compliance = compliance;
         _restrictions = restrictions; _wallets = wallets;
         _channels = channels; _reservations = reservations; _notifications = notifications;
+        _dailyLimits = dailyLimits;
         _audit = audit; _settings = settings.Value; _blaaizSettings = blaaizSettings.Value;
         _environment = environment; _logger = logger;
         _accounts = dataProtection.CreateProtector("KorridorX.FiatWalletWithdrawalDestination.AccountNumber.v1");
     }
+
+    public WalletWithdrawalExecutionService(AppDbContext db, IRemittanceProvider provider,
+        IWalletWithdrawalQuoteGateway quotes, IProviderPayoutLiquidityService liquidity,
+        IComplianceGateService compliance, IOutboundFundsRestrictionService restrictions,
+        IProviderWalletResolver wallets, PaymentChannelService channels,
+        IFinancialReservationService reservations, INotificationQueueService notifications,
+        IAuditService audit, IDataProtectionProvider dataProtection,
+        IOptions<WalletWithdrawalProcessingOptions> settings, IOptions<BlaaizOptions> blaaizSettings,
+        IHostEnvironment environment, ILogger<WalletWithdrawalExecutionService> logger)
+        : this(db, provider, quotes, liquidity, compliance, restrictions, wallets, channels,
+            reservations, DisabledDailyLimitService.Instance, notifications, audit, dataProtection,
+            settings, blaaizSettings, environment, logger) { }
 
     private bool DispatchAllowed => WalletWithdrawalDispatchSafetyPolicy.CanDispatch(
         _environment.EnvironmentName, _settings, _blaaizSettings);
@@ -393,6 +408,7 @@ public sealed class WalletWithdrawalExecutionService : IWalletWithdrawalExecutio
         await using var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
         try
         {
+            var dailyReceipt = await EnsureDailyReservationAsync(snapshot, ct);
             var row = await _db.FiatWalletWithdrawals.FromSqlInterpolated(
                     $"SELECT * FROM \"FiatWalletWithdrawals\" WHERE \"Id\" = {snapshot.Id} FOR UPDATE")
                 .AsNoTracking()
@@ -408,6 +424,7 @@ public sealed class WalletWithdrawalExecutionService : IWalletWithdrawalExecutio
                 row.PaymentChannelId != snapshot.PaymentChannelId)
                 throw new InvalidOperationException(
                     "Withdrawal changed since the preflight. No provider POST was attempted.");
+            EnsureSameDailyFacts(snapshot, row);
 
             var payout = await _db.Payouts.AsNoTracking().Include(x => x.Attempts)
                 .SingleAsync(x => x.Id == payoutId, ct);
@@ -431,10 +448,10 @@ public sealed class WalletWithdrawalExecutionService : IWalletWithdrawalExecutio
 
             if (row.BusinessProfileId.HasValue)
                 await EnsureBusinessAuthorizationAsync(row, ct);
-            _ = await _db.FinancialAccounts.FromSqlInterpolated(
-                    $"SELECT * FROM \"FinancialAccounts\" WHERE \"Id\" = {row.FinancialAccountId} FOR UPDATE")
-                .AsNoTracking()
-                .SingleAsync(ct);
+            var originalAttempt = payout.Attempts.Single();
+            if (originalAttempt.ComplianceDailyLimitReservationId != dailyReceipt?.ReservationId)
+                throw new InvalidOperationException("The original withdrawal capacity binding changed. No retry was claimed.");
+            await LockEligibleWalletAsync(row, ct);
             var reservation = await _db.FinancialReservations.AsNoTracking().SingleAsync(x =>
                 x.Id == row.FinancialReservationId &&
                 x.FinancialAccountId == row.FinancialAccountId &&
@@ -447,7 +464,6 @@ public sealed class WalletWithdrawalExecutionService : IWalletWithdrawalExecutio
                 reservation.CapturedAmount != 0m || reservation.ReleasedAmount != 0m)
                 throw new InvalidOperationException("Original wallet reservation is not fully held.");
 
-            var originalAttempt = payout.Attempts.Single();
             var now = DateTime.UtcNow;
             var originalRequestId = firstPost!.Id.ToString("D");
 
@@ -458,6 +474,7 @@ public sealed class WalletWithdrawalExecutionService : IWalletWithdrawalExecutio
             var changedAttempt = await _db.PayoutAttempts.Where(x =>
                     x.Id == originalAttempt.Id && x.PayoutId == payoutId &&
                     x.Status == ProviderRequestStatus.Pending &&
+                    x.ComplianceDailyLimitReservationId == originalAttempt.ComplianceDailyLimitReservationId &&
                     x.ProviderRequestId == null && x.ProviderResponseId == null)
                 .ExecuteUpdateAsync(update => update
                     .SetProperty(x => x.Status, ProviderRequestStatus.Failed)
@@ -504,6 +521,7 @@ public sealed class WalletWithdrawalExecutionService : IWalletWithdrawalExecutio
             _db.PayoutAttempts.Add(new PayoutAttempt
             {
                 PayoutId = payout.Id, Status = ProviderRequestStatus.Pending, AttemptedAt = now,
+                ComplianceDailyLimitReservationId = dailyReceipt?.ReservationId,
                 RequestPayloadJson = System.Text.Json.JsonSerializer.Serialize(new
                 {
                     withdrawal = row.Reference, retry = "admin_known_note_validation",
@@ -549,6 +567,7 @@ public sealed class WalletWithdrawalExecutionService : IWalletWithdrawalExecutio
         await using var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
         try
         {
+            var dailyReceipt = await EnsureDailyReservationAsync(snapshot, ct);
             var row = await _db.FiatWalletWithdrawals.FromSqlInterpolated(
                     $"SELECT * FROM \"FiatWalletWithdrawals\" WHERE \"Id\" = {snapshot.Id} FOR UPDATE")
                 .SingleAsync(ct);
@@ -563,6 +582,8 @@ public sealed class WalletWithdrawalExecutionService : IWalletWithdrawalExecutio
                 row.PaymentChannelId != snapshot.PaymentChannelId ||
                 row.FinancialReservationId != snapshot.FinancialReservationId)
                 throw new InvalidOperationException("Withdrawal data changed while preparing provider dispatch.");
+            EnsureSameDailyFacts(snapshot, row);
+            await LockEligibleWalletAsync(row, ct);
             var held = await _db.FinancialReservations.AsNoTracking().SingleOrDefaultAsync(x =>
                 x.Id == row.FinancialReservationId && x.FinancialAccountId == row.FinancialAccountId &&
                 x.RelatedEntityId == row.Id && x.RelatedEntityType == nameof(FiatWalletWithdrawal) &&
@@ -592,6 +613,7 @@ public sealed class WalletWithdrawalExecutionService : IWalletWithdrawalExecutio
             };
             payout.Attempts.Add(new PayoutAttempt
             {
+                ComplianceDailyLimitReservationId = dailyReceipt?.ReservationId,
                 Status = ProviderRequestStatus.Pending, AttemptedAt = DateTime.UtcNow,
                 RequestPayloadJson = System.Text.Json.JsonSerializer.Serialize(new
                 {
@@ -653,9 +675,15 @@ public sealed class WalletWithdrawalExecutionService : IWalletWithdrawalExecutio
         await using var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
         try
         {
+            var snapshot = await _db.FiatWalletWithdrawals.AsNoTracking()
+                .SingleAsync(x => x.Id == withdrawalId, ct);
+            // Prelock subject/operation before any financial row. Current
+            // verification revocation cannot suppress accounting for real spend.
+            _ = await EnsureDailyReservationAsync(snapshot, ct, forDispatch: false);
             var row = await _db.FiatWalletWithdrawals.FromSqlInterpolated(
                     $"SELECT * FROM \"FiatWalletWithdrawals\" WHERE \"Id\" = {withdrawalId} FOR UPDATE")
                 .SingleAsync(ct);
+            EnsureSameDailyFacts(snapshot, row);
             if (row.PayoutId != payoutId || row.Status is not (
                     FiatWalletWithdrawalStatus.Processing or FiatWalletWithdrawalStatus.RequiresReconciliation))
                 throw new InvalidOperationException("The claimed payout is no longer in a recoverable state.");
@@ -689,7 +717,9 @@ public sealed class WalletWithdrawalExecutionService : IWalletWithdrawalExecutio
         var row = await _db.FiatWalletWithdrawals.AsNoTracking().SingleOrDefaultAsync(x =>
             x.Id == withdrawalId && !x.IsDeleted && x.PayoutId != null &&
             (x.Status == FiatWalletWithdrawalStatus.Processing ||
-             x.Status == FiatWalletWithdrawalStatus.RequiresReconciliation), ct);
+             x.Status == FiatWalletWithdrawalStatus.RequiresReconciliation ||
+             x.Status == FiatWalletWithdrawalStatus.FailedReleased ||
+             x.Status == FiatWalletWithdrawalStatus.CancelledReleased), ct);
         if (row is null) return false;
         var payout = await _db.Payouts.AsNoTracking().SingleOrDefaultAsync(x =>
             x.Id == row.PayoutId && !x.IsDeleted && x.Purpose == PaymentOperationPurpose.Withdrawal &&
@@ -711,12 +741,21 @@ public sealed class WalletWithdrawalExecutionService : IWalletWithdrawalExecutio
         await using var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
         try
         {
+            var snapshot = await _db.FiatWalletWithdrawals.AsNoTracking()
+                .SingleAsync(x => x.Id == withdrawalId, ct);
+            _ = await EnsureDailyReservationAsync(snapshot, ct, forDispatch: false);
             var row = await _db.FiatWalletWithdrawals.FromSqlInterpolated(
                     $"SELECT * FROM \"FiatWalletWithdrawals\" WHERE \"Id\" = {withdrawalId} FOR UPDATE")
                 .SingleAsync(ct);
-            if (row.Status is FiatWalletWithdrawalStatus.Succeeded or
-                FiatWalletWithdrawalStatus.FailedReleased or FiatWalletWithdrawalStatus.CancelledReleased)
+            EnsureSameDailyFacts(snapshot, row);
+            if (row.Status == FiatWalletWithdrawalStatus.Succeeded)
             {
+                await tx.CommitAsync(ct);
+                return;
+            }
+            if (row.Status is FiatWalletWithdrawalStatus.FailedReleased or FiatWalletWithdrawalStatus.CancelledReleased)
+            {
+                await ApplyLateSuccessAsync(row, verified, ct);
                 await tx.CommitAsync(ct);
                 return;
             }
@@ -753,6 +792,15 @@ public sealed class WalletWithdrawalExecutionService : IWalletWithdrawalExecutio
             {
                 // All financial mutations (reservation + wallet + ledger,
                 // withdrawal status and notifications) commit atomically.
+                var dailyReservationId = await BoundDailyReservationAsync(row, payout, ct);
+                ComplianceDailyLimitConsumptionResult? consumption = null;
+                if (dailyReservationId is Guid capacityId)
+                {
+                    if (decision == WalletWithdrawalSettlementDecision.Capture)
+                        consumption = await _dailyLimits.ConsumeAsync(capacityId, ct: ct);
+                    else
+                        await _dailyLimits.ReleaseAsync(capacityId, "Verified withdrawal payout rejected", ct: ct);
+                }
                 _ = await _db.FinancialAccounts.FromSqlInterpolated(
                         $"SELECT * FROM \"FinancialAccounts\" WHERE \"Id\" = {row.FinancialAccountId} FOR UPDATE")
                     .SingleAsync(ct);
@@ -781,7 +829,8 @@ public sealed class WalletWithdrawalExecutionService : IWalletWithdrawalExecutio
                     payout.FailureReason = "Provider confirmed payout failed; wallet funds released.";
                 }
                 row.SettledAtUtc = DateTime.UtcNow;
-                row.OperationalHoldReason = null;
+                row.OperationalHoldReason = consumption?.RequiresOperationalReview == true
+                    ? "Verified withdrawal success requires compliance capacity review." : null;
                 payout.ProviderPayoutId ??= verified.ProviderTransactionId;
                 payout.ProviderReference = verified.ProviderReference;
                 var succeeded = decision == WalletWithdrawalSettlementDecision.Capture;
@@ -862,6 +911,117 @@ public sealed class WalletWithdrawalExecutionService : IWalletWithdrawalExecutio
         }
     }
 
+    private async Task<ComplianceDailyLimitReservationReceipt?> EnsureDailyReservationAsync(
+        FiatWalletWithdrawal row, CancellationToken ct, bool forDispatch = true)
+    {
+        var subject = WalletWithdrawalDailyLimitPolicy.Subject(row);
+        var key = new ComplianceDailyLimitSubjectKey(subject.SubjectType, subject.SubjectId,
+            subject.SubjectType == ComplianceDailyLimitSubjectType.BusinessProfile ? subject.SubjectId : null);
+        var principal = WalletWithdrawalDailyLimitPolicy.Principal(row);
+        var receipt = forDispatch
+            ? await _dailyLimits.EnsureReservedAsync(ComplianceDailyLimitOperationType.FiatWithdrawal,
+                row.Id, key, row.CurrencyCode, principal, ct)
+            : await _dailyLimits.FindReservationAsync(ComplianceDailyLimitOperationType.FiatWithdrawal,
+                row.Id, key, row.CurrencyCode, principal, ct);
+        if (receipt is not null && (receipt.OperationType != ComplianceDailyLimitOperationType.FiatWithdrawal ||
+                receipt.OperationId != row.Id || receipt.AttemptNumber != 1))
+            throw new InvalidOperationException("The withdrawal capacity reservation does not match its original instruction.");
+        return receipt;
+    }
+
+    private static void EnsureSameDailyFacts(FiatWalletWithdrawal snapshot, FiatWalletWithdrawal row)
+    {
+        if (row.Id != snapshot.Id || row.FinancialAccountId != snapshot.FinancialAccountId ||
+            row.OwnerType != snapshot.OwnerType || row.OwnerId != snapshot.OwnerId ||
+            row.CustomerProfileId != snapshot.CustomerProfileId || row.BusinessProfileId != snapshot.BusinessProfileId ||
+            row.CurrencyCode != snapshot.CurrencyCode ||
+            WalletWithdrawalDailyLimitPolicy.Subject(row) != WalletWithdrawalDailyLimitPolicy.Subject(snapshot) ||
+            WalletWithdrawalDailyLimitPolicy.Principal(row) != WalletWithdrawalDailyLimitPolicy.Principal(snapshot))
+            throw new InvalidOperationException("The withdrawal financial subject or principal changed during processing.");
+    }
+
+    private async Task LockEligibleWalletAsync(FiatWalletWithdrawal row, CancellationToken ct)
+    {
+        var wallet = await _db.FinancialAccounts.FromSqlInterpolated(
+                $"SELECT * FROM \"FinancialAccounts\" WHERE \"Id\" = {row.FinancialAccountId} FOR UPDATE")
+            .SingleAsync(ct);
+        await _db.Entry(wallet).ReloadAsync(ct);
+        if (wallet.IsDeleted || wallet.Status != FinancialAccountStatus.Active ||
+            wallet.AccountType != FinancialAccountType.Customer || wallet.OwnerType != row.OwnerType ||
+            wallet.OwnerId != row.OwnerId || wallet.AssetCode != row.CurrencyCode)
+            throw new InvalidOperationException("The withdrawal source wallet changed before the provider claim.");
+    }
+
+    private async Task<Guid?> BoundDailyReservationAsync(FiatWalletWithdrawal row, Payout payout,
+        CancellationToken ct)
+    {
+        var receiptId = WalletWithdrawalDailyLimitPolicy.BoundReceipt(payout, _dailyLimits.IsEnabled);
+        if (receiptId is null)
+            return null;
+
+        var subject = WalletWithdrawalDailyLimitPolicy.Subject(row);
+        var principal = WalletWithdrawalDailyLimitPolicy.Principal(row);
+        Guid? tenant = subject.SubjectType == ComplianceDailyLimitSubjectType.BusinessProfile ? subject.SubjectId : null;
+        var bound = await (from reservation in _db.ComplianceDailyLimitReservations.IgnoreQueryFilters().AsNoTracking()
+                           join usage in _db.ComplianceDailyLimitUsages.IgnoreQueryFilters().AsNoTracking()
+                               on reservation.UsageId equals usage.Id
+                           where reservation.Id == receiptId &&
+                               reservation.OperationType == ComplianceDailyLimitOperationType.FiatWithdrawal &&
+                               reservation.OperationId == row.Id && reservation.AttemptNumber == 1 &&
+                               reservation.SourceCurrencyCode == row.CurrencyCode &&
+                               reservation.SourcePrincipal == principal &&
+                               usage.SubjectType == subject.SubjectType && usage.SubjectId == subject.SubjectId &&
+                               usage.TenantBusinessProfileId == tenant
+                           select reservation.Id).AnyAsync(ct);
+        if (!bound)
+            throw new InvalidOperationException("The original withdrawal capacity binding could not be verified.");
+        return receiptId;
+    }
+
+    private async Task ApplyLateSuccessAsync(FiatWalletWithdrawal row,
+        RemittanceTransactionStatusResult verified, CancellationToken ct)
+    {
+        if (row.PayoutId is not Guid payoutId) return;
+        var payout = await _db.Payouts.Include(x => x.Attempts).SingleAsync(x =>
+            x.Id == payoutId && !x.IsDeleted && x.Purpose == PaymentOperationPurpose.Withdrawal &&
+            x.RelatedEntityId == row.Id && x.RelatedEntityType == nameof(FiatWalletWithdrawal), ct);
+        var matchedAttempt = WalletWithdrawalDailyLimitPolicy.VerifiedAttempt(payout, verified.ProviderTransactionId);
+        if (matchedAttempt is null || WalletWithdrawalSettlementPolicy.Classify(row,
+                matchedAttempt.ProviderResponseId ?? payout.ProviderPayoutId, verified) !=
+                WalletWithdrawalSettlementDecision.Capture)
+            return;
+
+        var receiptId = await BoundDailyReservationAsync(row, payout, ct);
+        var result = receiptId is Guid capacityId
+            ? await _dailyLimits.ConsumeAsync(capacityId, ct: ct) : null;
+        const string hold = "Provider confirmed success after wallet release. Financial and compliance review required.";
+        var firstEvidence = row.OperationalHoldReason != hold;
+        row.OperationalHoldReason = hold;
+        row.LastUpdatedAt = DateTime.UtcNow;
+        matchedAttempt.ProviderResponseId = verified.ProviderTransactionId;
+        matchedAttempt.ResponsePayloadJson = verified.RawResponseJson;
+        matchedAttempt.Status = ProviderRequestStatus.Successful;
+        // Preserve released wallet/withdrawal state. A verified old attempt must
+        // not overwrite a newer attempt's payout snapshot or debit another wallet.
+        if (WalletWithdrawalDailyLimitPolicy.IsCurrentVerifiedAttempt(payout,
+                matchedAttempt, verified.ProviderTransactionId))
+        {
+            payout.ProviderPayoutId ??= verified.ProviderTransactionId;
+            payout.ProviderReference = verified.ProviderReference;
+            payout.Status = PayoutStatus.Successful;
+            payout.CompletedAt ??= DateTime.UtcNow;
+            payout.LastUpdatedAt = DateTime.UtcNow;
+        }
+        if (firstEvidence || result?.RestoredReleasedExposure == true)
+            _audit.Stage(new AuditRecordRequest("FIAT_WITHDRAWAL_LATE_VERIFIED_SUCCESS_REVIEW",
+                "WalletWithdrawal", nameof(FiatWalletWithdrawal), row.Id.ToString(),
+                NewValues: new { row.Reference, row.Status, payout.Id,
+                    PayoutAttemptId = matchedAttempt.Id, DailyLimitReservationId = receiptId,
+                    verified.ProviderTransactionId, CapacityRestored = result?.RestoredReleasedExposure },
+                Metadata: new { RequiresOperationalReview = true }, UserId: null));
+        await _db.SaveChangesAsync(ct);
+    }
+
     public async Task CancelUnsubmittedAsync(Guid withdrawalId, Guid adminUserId, string reason,
         CancellationToken ct = default)
     {
@@ -870,17 +1030,28 @@ public sealed class WalletWithdrawalExecutionService : IWalletWithdrawalExecutio
         if (adminUserId == Guid.Empty || string.IsNullOrWhiteSpace(reason) || reason.Trim().Length > 500)
             throw new InvalidOperationException("A valid admin and cancellation reason are required.");
 
-        // Lock the withdrawal first. A previously claimed payout can never be
-        // cancelled/released on assumption of failure: it must be reconciled.
+        // Prelock compliance capacity, then the withdrawal and wallet. A claimed
+        // payout can never be cancelled on an assumption of provider failure.
         await using var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
         try
         {
+            var snapshot = await _db.FiatWalletWithdrawals.AsNoTracking()
+                .SingleAsync(x => x.Id == withdrawalId, ct);
+            var dailyReceipt = await EnsureDailyReservationAsync(snapshot, ct, forDispatch: false);
             var row = await _db.FiatWalletWithdrawals.FromSqlInterpolated(
                     $"SELECT * FROM \"FiatWalletWithdrawals\" WHERE \"Id\" = {withdrawalId} FOR UPDATE")
                 .SingleAsync(ct);
+            EnsureSameDailyFacts(snapshot, row);
             if (!WalletWithdrawalDispatchSafetyPolicy.CanCancelUnsubmitted(row) ||
                 row.FinancialReservationId is null)
                 throw new InvalidOperationException("Only a never-submitted wallet withdrawal can be cancelled safely.");
+            // Cancellation remains possible when current eligibility blocks new
+            // outbound work. Prove the original binding without authorising dispatch.
+            if (dailyReceipt?.Status == ComplianceDailyLimitReservationStatus.Consumed)
+                throw new InvalidOperationException("The withdrawal capacity already records spend. Restricted review is required before a wallet release.");
+            if (dailyReceipt is not null)
+                await _dailyLimits.ReleaseAsync(dailyReceipt.ReservationId,
+                    "Admin cancelled a never-submitted withdrawal", adminUserId, ct);
             _ = await _db.FinancialAccounts.FromSqlInterpolated(
                     $"SELECT * FROM \"FinancialAccounts\" WHERE \"Id\" = {row.FinancialAccountId} FOR UPDATE")
                 .SingleAsync(ct);

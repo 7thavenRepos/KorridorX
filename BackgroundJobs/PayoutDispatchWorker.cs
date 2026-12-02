@@ -1,4 +1,5 @@
 using KorridorX.Configuration;
+using KorridorX.Services.EmbeddedFinance;
 using KorridorX.Services.Payments;
 using Microsoft.Extensions.Options;
 
@@ -45,11 +46,16 @@ public class PayoutDispatchWorker : BackgroundService
                     var dispatched = await payoutService.DispatchPendingAsync(
                         Math.Min(options.ReconciliationBatchSize, 100),
                         stoppingToken);
+                    var embeddedDispatcher = scope.ServiceProvider.GetRequiredService<IEmbeddedFinancePayoutDispatcher>();
+                    var embedded = await embeddedDispatcher.DispatchPendingAsync(
+                        Math.Min(options.ReconciliationBatchSize, 100), stoppingToken);
 
                     if (dispatched > 0)
                     {
                         _logger.LogInformation("Dispatched {Count} pending KorridorX payouts.", dispatched);
                     }
+                    if (embedded > 0)
+                        _logger.LogInformation("Claimed {Count} newly budgeted embedded payouts for provider dispatch.", embedded);
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {

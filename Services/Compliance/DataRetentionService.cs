@@ -441,6 +441,32 @@ public sealed class DataRetentionService : IDataRetentionService
                     x.Status == RegulatoryReportStatus.Filed ||
                     x.Status == RegulatoryReportStatus.Withdrawn))
                 .ToListAsync(ct),
+            RetentionRecordType.BusinessOwnerSignaAttempt => await _db.BusinessOwnerSignaAttempts.AsNoTracking()
+                .Where(x => !x.IsDeleted && !x.IsCurrent && x.CreatedAt < cutoff)
+                .OrderBy(x => x.CreatedAt).Take(limit)
+                .Select(x => new RetentionCandidate(x.Id, nameof(BusinessOwnerSignaAttempt), x.ComplianceCaseId, null,
+                    x.CoordinationStatus == BusinessOwnerSignaCoordinationStatus.Superseded &&
+                    (x.ProviderSessionId == null ||
+                     x.SessionStatus == SignaVerificationSessionStatus.Approved ||
+                     x.SessionStatus == SignaVerificationSessionStatus.Rejected ||
+                     x.SessionStatus == SignaVerificationSessionStatus.Expired ||
+                     x.SessionStatus == SignaVerificationSessionStatus.Cancelled) &&
+                    x.OperationLeaseOwner == null))
+                .ToListAsync(ct),
+            RetentionRecordType.SignaVerificationAttempt => await _db.SignaVerificationAttempts.AsNoTracking()
+                .Where(x => !x.IsDeleted && !x.IsCurrent && x.CreatedAt < cutoff)
+                .OrderBy(x => x.CreatedAt).Take(limit)
+                .Select(x => new RetentionCandidate(x.Id, nameof(SignaVerificationAttempt), x.ComplianceCaseId, null,
+                    (x.SessionStatus == SignaVerificationSessionStatus.Approved ||
+                     x.SessionStatus == SignaVerificationSessionStatus.Rejected ||
+                     x.SessionStatus == SignaVerificationSessionStatus.Expired ||
+                     x.SessionStatus == SignaVerificationSessionStatus.Cancelled) &&
+                    x.AssociationStatus != SignaCustomerAssociationStatus.Pending &&
+                    x.AssociationStatus != SignaCustomerAssociationStatus.Linking &&
+                    x.AssociationStatus != SignaCustomerAssociationStatus.Unknown &&
+                    x.AssociationStatus != SignaCustomerAssociationStatus.AwaitingProviderCustomer &&
+                    x.OperationLeaseOwner == null))
+                .ToListAsync(ct),
             _ => throw new InvalidOperationException("Unsupported retention record type.")
         };
     }
@@ -449,6 +475,38 @@ public sealed class DataRetentionService : IDataRetentionService
         RetentionCandidate candidate,
         CancellationToken ct)
     {
+        if (candidate.EntityName == nameof(WebhookEvent) && !candidate.ComplianceCaseId.HasValue)
+        {
+            var receipt = await _db.WebhookEvents.AsNoTracking().FirstOrDefaultAsync(x => x.Id == candidate.Id, ct);
+            if (receipt is not null && receipt.EventType.StartsWith("merchant.kyc.session.", StringComparison.Ordinal))
+            {
+                try
+                {
+                    using var document = System.Text.Json.JsonDocument.Parse(receipt.RawPayloadJson);
+                    var data = document.RootElement.GetProperty("data");
+                    var sessionId = data.GetProperty("session_id").GetString();
+                    var businessId = data.GetProperty("business_id").GetString();
+                    var reference = data.GetProperty("customer_reference").GetString();
+                    if (!Guid.TryParse(sessionId, out var sessionGuid) || !Guid.TryParse(businessId, out var businessGuid) ||
+                        string.IsNullOrWhiteSpace(reference)) return true;
+                    sessionId = sessionGuid.ToString("D");
+                    businessId = businessGuid.ToString("D");
+                    var caseId = await _db.SignaVerificationAttempts.AsNoTracking()
+                        .Where(x => x.ProviderSessionId == sessionId && x.ProviderBusinessId == businessId &&
+                            x.CustomerReference == reference && x.ComplianceCaseId != null)
+                        .Select(x => x.ComplianceCaseId).FirstOrDefaultAsync(ct);
+                    if (!caseId.HasValue)
+                        caseId = await _db.BusinessOwnerSignaAttempts.AsNoTracking()
+                            .Where(x => x.ProviderSessionId == sessionId && x.ProviderBusinessId == businessId &&
+                                x.CustomerReference == reference && x.ComplianceCaseId != null)
+                            .Select(x => x.ComplianceCaseId).FirstOrDefaultAsync(ct);
+                    if (caseId.HasValue) candidate = candidate with { ComplianceCaseId = caseId };
+                }
+                catch (System.Text.Json.JsonException) { return true; }
+                catch (InvalidOperationException) { return true; }
+                catch (KeyNotFoundException) { return true; }
+            }
+        }
         return await _db.LegalHolds.AsNoTracking().AnyAsync(x =>
             !x.IsDeleted &&
             x.Status == LegalHoldStatus.Active &&
@@ -467,6 +525,8 @@ public sealed class DataRetentionService : IDataRetentionService
     {
         BaseEntity? entity = recordType switch
         {
+            RetentionRecordType.BusinessOwnerSignaAttempt => await _db.BusinessOwnerSignaAttempts.FirstOrDefaultAsync(x => x.Id == id, ct),
+            RetentionRecordType.SignaVerificationAttempt => await _db.SignaVerificationAttempts.FirstOrDefaultAsync(x => x.Id == id, ct),
             RetentionRecordType.NotificationMessage => await _db.NotificationMessages.FirstOrDefaultAsync(x => x.Id == id, ct),
             RetentionRecordType.ProviderRequestLog => await _db.ProviderRequestLogs.FirstOrDefaultAsync(x => x.Id == id, ct),
             RetentionRecordType.WebhookEvent => await _db.WebhookEvents.FirstOrDefaultAsync(x => x.Id == id, ct),

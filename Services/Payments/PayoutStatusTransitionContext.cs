@@ -14,5 +14,6 @@ public sealed record PayoutStatusTransitionContext
     string? RequestPayloadJson = null,
     string? ResponsePayloadJson = null,
     string? MetadataJson = null,
-    DateTime? OccurredAt = null
+    DateTime? OccurredAt = null,
+    bool IsAuthoritativeProviderOutcome = false
 );

@@ -1338,6 +1338,316 @@ namespace KorridorX.Migrations
                     b.ToTable("BusinessKybDocuments");
                 });
 
+            modelBuilder.Entity("KorridorX.Models.Compliance.BusinessOwnerSignaAttempt", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("AmlMatchTypesJson")
+                        .IsRequired()
+                        .HasColumnType("jsonb");
+
+                    b.Property<string>("AmlStatus")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<int>("AttemptNumber")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(1);
+
+                    b.Property<string>("BindReason")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)");
+
+                    b.Property<DateTime?>("BoundAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("BoundByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("BusinessBeneficialOwnerId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("BusinessKybApplicationId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("BusinessProfileId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("BusinessSnapshotFingerprint")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTime?>("CompletedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("ComplianceCaseId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ConnectionFingerprint")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<int>("CoordinationStatus")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(1);
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("CustomerReference")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)");
+
+                    b.Property<DateTime?>("DeletedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("DeletedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("FullDocumentHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("HandoffPreparationReason")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)");
+
+                    b.Property<DateTime?>("HandoffPreparedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("HandoffPreparedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("HandoffReason")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)");
+
+                    b.Property<DateTime?>("HandoffRecordedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("HandoffRecordedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("HandoffReference")
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)");
+
+                    b.Property<bool>("IsCurrent")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(true);
+
+                    b.Property<bool>("IsDeleted")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("LastErrorCode")
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)");
+
+                    b.Property<DateTime?>("LastProviderEventAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("LastReconciledAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("LastUpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("LastUpdatedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("NextReconcileAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("OperationLeaseOwner")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("OperationLeasePurpose")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<DateTime?>("OperationLeaseUntilUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("OriginalOwnerProviderStatus")
+                        .IsRequired()
+                        .HasMaxLength(50)
+                        .HasColumnType("character varying(50)");
+
+                    b.Property<string>("OwnerSnapshotFingerprint")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("ProtectedDocumentHashKey")
+                        .IsRequired()
+                        .HasMaxLength(1024)
+                        .HasColumnType("character varying(1024)");
+
+                    b.Property<string>("ProviderBusinessId")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<int>("ProviderCode")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(1);
+
+                    b.Property<string>("ProviderCustomerId")
+                        .IsRequired()
+                        .HasMaxLength(150)
+                        .HasColumnType("character varying(150)");
+
+                    b.Property<Guid>("ProviderCustomerMappingId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ProviderOwnerId")
+                        .IsRequired()
+                        .HasMaxLength(150)
+                        .HasColumnType("character varying(150)");
+
+                    b.Property<string>("ProviderSessionId")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("RejectionType")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<string>("RequirementsJson")
+                        .IsRequired()
+                        .HasColumnType("jsonb");
+
+                    b.Property<int>("RetryCount")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0);
+
+                    b.Property<long>("Revision")
+                        .IsConcurrencyToken()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasDefaultValue(1L);
+
+                    b.Property<string>("SafeLastError")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)");
+
+                    b.Property<string>("SafeRejectionReason")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)");
+
+                    b.Property<DateTime?>("SessionCreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("SessionExpiresAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int?>("SessionStatus")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("SupersedeReason")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)");
+
+                    b.Property<DateTime?>("SupersededAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("SupersededByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("VerificationLinkExpiresAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("VerifiedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("BusinessBeneficialOwnerId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_OwnerSignaAttempts_CurrentOwner")
+                        .HasFilter("\"IsCurrent\" = TRUE");
+
+                    b.HasIndex("BusinessKybApplicationId");
+
+                    b.HasIndex("ComplianceCaseId");
+
+                    b.HasIndex("OperationLeaseUntilUtc");
+
+                    b.HasIndex("ProviderCustomerMappingId");
+
+                    b.HasIndex("BusinessBeneficialOwnerId", "AttemptNumber")
+                        .IsUnique()
+                        .HasDatabaseName("UX_OwnerSignaAttempts_OwnerAttempt");
+
+                    b.HasIndex("BusinessProfileId", "CreatedAt")
+                        .HasDatabaseName("IX_OwnerSignaAttempts_BusinessCreated");
+
+                    b.HasIndex("IsCurrent", "NextReconcileAtUtc")
+                        .HasDatabaseName("IX_OwnerSignaAttempts_Reconciliation");
+
+                    b.HasIndex("ProviderCode", "ConnectionFingerprint", "CustomerReference")
+                        .IsUnique()
+                        .HasDatabaseName("UX_OwnerSignaAttempts_ConnectionReference");
+
+                    b.HasIndex("ProviderCode", "ConnectionFingerprint", "ProviderSessionId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_OwnerSignaAttempts_ConnectionSession")
+                        .HasFilter("\"ProviderSessionId\" IS NOT NULL");
+
+                    b.ToTable("BusinessOwnerSignaAttempts", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_OwnerSignaAttempts_AmlShape", "jsonb_typeof(\"AmlMatchTypesJson\") = 'array'");
+
+                            t.HasCheckConstraint("CK_OwnerSignaAttempts_AmlState", "\"AmlStatus\" IS NULL OR \"AmlStatus\" IN ('PENDING', 'CLEAR', 'MATCH', 'NOT_PERFORMED', 'UNKNOWN')");
+
+                            t.HasCheckConstraint("CK_OwnerSignaAttempts_BoundStage", "(\"CoordinationStatus\" <> 2 OR \"HandoffRecordedAtUtc\" IS NOT NULL) AND (\"CoordinationStatus\" NOT IN (3, 4) OR \"ProviderSessionId\" IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_OwnerSignaAttempts_CoordinationState", "\"CoordinationStatus\" IN (1, 2, 3, 4, 5, 6, 7)");
+
+                            t.HasCheckConstraint("CK_OwnerSignaAttempts_Counts", "\"AttemptNumber\" >= 1 AND \"Revision\" >= 1 AND \"RetryCount\" >= 0");
+
+                            t.HasCheckConstraint("CK_OwnerSignaAttempts_Fingerprints", "\"ConnectionFingerprint\" ~ '^[A-Fa-f0-9]{64}$' AND \"OwnerSnapshotFingerprint\" ~ '^[A-Fa-f0-9]{64}$' AND \"BusinessSnapshotFingerprint\" ~ '^[A-Fa-f0-9]{64}$' AND \"FullDocumentHash\" ~ '^[A-Fa-f0-9]{64}$'");
+
+                            t.HasCheckConstraint("CK_OwnerSignaAttempts_HandoffPrepared", "(\"HandoffPreparedAtUtc\" IS NULL AND \"HandoffPreparedByUserId\" IS NULL AND \"HandoffPreparationReason\" IS NULL) OR (\"HandoffPreparedAtUtc\" IS NOT NULL AND \"HandoffPreparedByUserId\" IS NOT NULL AND \"HandoffPreparedByUserId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"HandoffPreparationReason\" IS NOT NULL AND length(trim(\"HandoffPreparationReason\")) > 0)");
+
+                            t.HasCheckConstraint("CK_OwnerSignaAttempts_HandoffRecorded", "(\"HandoffRecordedAtUtc\" IS NULL AND \"HandoffRecordedByUserId\" IS NULL AND \"HandoffReference\" IS NULL AND \"HandoffReason\" IS NULL) OR (\"HandoffRecordedAtUtc\" IS NOT NULL AND \"HandoffRecordedByUserId\" IS NOT NULL AND \"HandoffRecordedByUserId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"HandoffReference\" IS NOT NULL AND length(trim(\"HandoffReference\")) > 0 AND \"HandoffReason\" IS NOT NULL AND length(trim(\"HandoffReason\")) > 0)");
+
+                            t.HasCheckConstraint("CK_OwnerSignaAttempts_Lease", "(\"OperationLeaseOwner\" IS NULL AND \"OperationLeaseUntilUtc\" IS NULL AND \"OperationLeasePurpose\" IS NULL) OR (\"OperationLeaseOwner\" IS NOT NULL AND \"OperationLeaseOwner\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"OperationLeaseUntilUtc\" IS NOT NULL AND \"OperationLeasePurpose\" IS NOT NULL AND length(trim(\"OperationLeasePurpose\")) > 0)");
+
+                            t.HasCheckConstraint("CK_OwnerSignaAttempts_ProtectedKey", "length(trim(\"ProtectedDocumentHashKey\")) > 0");
+
+                            t.HasCheckConstraint("CK_OwnerSignaAttempts_Provider", "\"ProviderCode\" = 1");
+
+                            t.HasCheckConstraint("CK_OwnerSignaAttempts_References", "length(trim(\"ProviderBusinessId\")) > 0 AND length(trim(\"ProviderCustomerId\")) > 0 AND length(trim(\"ProviderOwnerId\")) > 0 AND length(trim(\"OriginalOwnerProviderStatus\")) > 0 AND length(trim(\"CustomerReference\")) > 0");
+
+                            t.HasCheckConstraint("CK_OwnerSignaAttempts_Rejection", "\"RejectionType\" IS NULL OR \"RejectionType\" IN ('FINAL', 'RETRYABLE')");
+
+                            t.HasCheckConstraint("CK_OwnerSignaAttempts_Requirements", "CASE WHEN jsonb_typeof(\"RequirementsJson\") = 'array' THEN jsonb_array_length(\"RequirementsJson\") BETWEEN 1 AND 5 ELSE FALSE END");
+
+                            t.HasCheckConstraint("CK_OwnerSignaAttempts_SessionBinding", "(\"ProviderSessionId\" IS NULL AND \"SessionStatus\" IS NULL AND \"BoundAtUtc\" IS NULL AND \"BoundByUserId\" IS NULL AND \"BindReason\" IS NULL) OR (\"ProviderSessionId\" IS NOT NULL AND length(trim(\"ProviderSessionId\")) > 0 AND \"SessionStatus\" IS NOT NULL AND \"HandoffRecordedAtUtc\" IS NOT NULL AND \"BoundAtUtc\" IS NOT NULL AND \"BoundByUserId\" IS NOT NULL AND \"BoundByUserId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"BindReason\" IS NOT NULL AND length(trim(\"BindReason\")) > 0)");
+
+                            t.HasCheckConstraint("CK_OwnerSignaAttempts_SessionState", "\"SessionStatus\" IS NULL OR \"SessionStatus\" IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 99)");
+
+                            t.HasCheckConstraint("CK_OwnerSignaAttempts_Superseded", "(\"CoordinationStatus\" <> 7 AND \"SupersededAtUtc\" IS NULL AND \"SupersededByUserId\" IS NULL AND \"SupersedeReason\" IS NULL) OR (\"CoordinationStatus\" = 7 AND NOT \"IsCurrent\" AND \"SupersededAtUtc\" IS NOT NULL AND \"SupersededByUserId\" IS NOT NULL AND \"SupersededByUserId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"SupersedeReason\" IS NOT NULL AND length(trim(\"SupersedeReason\")) > 0)");
+
+                            t.HasCheckConstraint("CK_OwnerSignaAttempts_Verified", "\"CoordinationStatus\" <> 4 OR (\"SessionStatus\" = 5 AND \"VerifiedAtUtc\" IS NOT NULL AND \"CompletedAtUtc\" IS NOT NULL)");
+                        });
+                });
+
             modelBuilder.Entity("KorridorX.Models.Compliance.ComplianceCase", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1652,6 +1962,538 @@ namespace KorridorX.Migrations
                     b.HasIndex("TransferId");
 
                     b.ToTable("ComplianceChecks");
+                });
+
+            modelBuilder.Entity("KorridorX.Models.Compliance.ComplianceDailyLimitPolicyVersion", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("CustomerType")
+                        .HasColumnType("integer");
+
+                    b.Property<decimal>("DailyLimit")
+                        .HasPrecision(36, 18)
+                        .HasColumnType("numeric(36,18)");
+
+                    b.Property<DateTime?>("DeletedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("DeletedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("EffectiveFromUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<bool>("IsDeleted")
+                        .HasColumnType("boolean");
+
+                    b.Property<Guid>("JurisdictionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("LastUpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("LastUpdatedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("PublishedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("PublishedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ReferenceCurrencyCode")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)");
+
+                    b.Property<long>("Revision")
+                        .IsConcurrencyToken()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasDefaultValue(1L);
+
+                    b.Property<int>("Status")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(1);
+
+                    b.Property<string>("TimeZoneId")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)");
+
+                    b.Property<int>("Version")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(1);
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ReferenceCurrencyCode");
+
+                    b.HasIndex("JurisdictionId", "CustomerType", "EffectiveFromUtc")
+                        .IsUnique()
+                        .HasDatabaseName("UX_DailyLimitPolicyVersions_PublishedStart")
+                        .HasFilter("\"PublishedAtUtc\" IS NOT NULL");
+
+                    b.HasIndex("JurisdictionId", "CustomerType", "Version")
+                        .IsUnique()
+                        .HasDatabaseName("UX_DailyLimitPolicyVersions_LineageVersion");
+
+                    b.HasIndex("JurisdictionId", "CustomerType", "Status", "EffectiveFromUtc")
+                        .HasDatabaseName("IX_DailyLimitPolicyVersions_Resolution");
+
+                    b.ToTable("ComplianceDailyLimitPolicyVersions", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_DailyLimitPolicyVersions_Amounts", "\"DailyLimit\" >= 0 AND \"Version\" >= 1 AND \"Revision\" >= 1");
+
+                            t.HasCheckConstraint("CK_DailyLimitPolicyVersions_State", "(\"Status\" = 1 AND \"PublishedAtUtc\" IS NULL AND \"PublishedByUserId\" IS NULL) OR (\"Status\" IN (2, 3) AND \"PublishedAtUtc\" IS NOT NULL AND \"PublishedByUserId\" IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_DailyLimitPolicyVersions_Type", "\"CustomerType\" IN (1, 2)");
+
+                            t.HasCheckConstraint("CK_DailyLimitPolicyVersions_Zone", "length(trim(\"TimeZoneId\")) > 0");
+                        });
+                });
+
+            modelBuilder.Entity("KorridorX.Models.Compliance.ComplianceDailyLimitReservation", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("AcceptedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("AttemptNumber")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(1);
+
+                    b.Property<DateTime?>("ConsumedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("DeletedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("DeletedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("FxObservedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<decimal>("FxRate")
+                        .HasPrecision(36, 18)
+                        .HasColumnType("numeric(36,18)");
+
+                    b.Property<Guid?>("FxRateObservationId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("FxRateSource")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)");
+
+                    b.Property<bool>("IsDeleted")
+                        .HasColumnType("boolean");
+
+                    b.Property<DateTime?>("LastUpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("LastUpdatedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("LateConsumedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("OperationId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("OperationType")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("OperationalReviewResolutionReason")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
+                    b.Property<DateTime?>("OperationalReviewResolvedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("OperationalReviewResolvedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("PolicyVersionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal>("ReferenceAmount")
+                        .HasPrecision(36, 18)
+                        .HasColumnType("numeric(36,18)");
+
+                    b.Property<string>("ReferenceCurrencyCode")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)");
+
+                    b.Property<string>("ReleaseReason")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)");
+
+                    b.Property<DateTime?>("ReleasedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<bool>("RequiresOperationalReview")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(false);
+
+                    b.Property<long>("Revision")
+                        .IsConcurrencyToken()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasDefaultValue(1L);
+
+                    b.Property<string>("SourceCurrencyCode")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)");
+
+                    b.Property<decimal>("SourcePrincipal")
+                        .HasPrecision(36, 18)
+                        .HasColumnType("numeric(36,18)");
+
+                    b.Property<int>("Status")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(1);
+
+                    b.Property<Guid>("UsageId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("FxRateObservationId");
+
+                    b.HasIndex("PolicyVersionId");
+
+                    b.HasIndex("ReferenceCurrencyCode");
+
+                    b.HasIndex("SourceCurrencyCode");
+
+                    b.HasIndex("UsageId")
+                        .HasDatabaseName("IX_DailyLimitReservations_OperationalReview")
+                        .HasFilter("\"RequiresOperationalReview\" = TRUE");
+
+                    b.HasIndex("OperationType", "OperationId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_DailyLimitReservations_AcceptedOperation")
+                        .HasFilter("\"Status\" IN (1, 2)");
+
+                    b.HasIndex("UsageId", "Status")
+                        .HasDatabaseName("IX_DailyLimitReservations_UsageStatus");
+
+                    b.HasIndex("OperationType", "OperationId", "AttemptNumber")
+                        .IsUnique()
+                        .HasDatabaseName("UX_DailyLimitReservations_OperationAttempt");
+
+                    b.ToTable("ComplianceDailyLimitReservations", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_DailyLimitReservations_Amounts", "\"SourcePrincipal\" > 0 AND \"ReferenceAmount\" > 0 AND \"FxRate\" > 0 AND \"AttemptNumber\" >= 1 AND \"Revision\" >= 1");
+
+                            t.HasCheckConstraint("CK_DailyLimitReservations_LateConsumption", "\"LateConsumedAtUtc\" IS NULL OR (\"Status\" = 3 AND \"ReleasedAtUtc\" IS NOT NULL AND \"LateConsumedAtUtc\" >= \"ReleasedAtUtc\")");
+
+                            t.HasCheckConstraint("CK_DailyLimitReservations_Operation", "\"OperationType\" IN (1, 2, 3, 4) AND \"OperationId\" <> '00000000-0000-0000-0000-000000000000'::uuid");
+
+                            t.HasCheckConstraint("CK_DailyLimitReservations_RateSource", "length(trim(\"FxRateSource\")) > 0");
+
+                            t.HasCheckConstraint("CK_DailyLimitReservations_ReviewResolution", "(\"OperationalReviewResolvedAtUtc\" IS NULL AND \"OperationalReviewResolvedByUserId\" IS NULL AND \"OperationalReviewResolutionReason\" IS NULL AND (\"LateConsumedAtUtc\" IS NULL OR \"RequiresOperationalReview\")) OR (NOT \"RequiresOperationalReview\" AND \"LateConsumedAtUtc\" IS NOT NULL AND \"OperationalReviewResolvedAtUtc\" IS NOT NULL AND \"OperationalReviewResolvedAtUtc\" >= \"LateConsumedAtUtc\" AND \"OperationalReviewResolvedByUserId\" IS NOT NULL AND \"OperationalReviewResolvedByUserId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"OperationalReviewResolutionReason\" IS NOT NULL AND length(trim(\"OperationalReviewResolutionReason\")) > 0)");
+
+                            t.HasCheckConstraint("CK_DailyLimitReservations_State", "(\"Status\" = 1 AND \"ConsumedAtUtc\" IS NULL AND \"ReleasedAtUtc\" IS NULL AND \"ReleaseReason\" IS NULL) OR (\"Status\" = 2 AND \"ConsumedAtUtc\" IS NOT NULL AND \"ConsumedAtUtc\" >= \"AcceptedAtUtc\" AND \"ReleasedAtUtc\" IS NULL AND \"ReleaseReason\" IS NULL) OR (\"Status\" = 3 AND \"ReleasedAtUtc\" IS NOT NULL AND \"ReleasedAtUtc\" >= \"AcceptedAtUtc\" AND \"ConsumedAtUtc\" IS NULL AND \"ReleaseReason\" IS NOT NULL AND length(trim(\"ReleaseReason\")) > 0)");
+
+                            t.HasCheckConstraint("CK_DailyLimitReservations_Valuation", "(\"SourceCurrencyCode\" = \"ReferenceCurrencyCode\" AND \"FxRate\" = 1 AND \"ReferenceAmount\" = \"SourcePrincipal\" AND \"FxRateObservationId\" IS NULL AND \"FxObservedAtUtc\" IS NULL) OR (\"SourceCurrencyCode\" <> \"ReferenceCurrencyCode\" AND \"FxRateObservationId\" IS NOT NULL AND \"FxObservedAtUtc\" IS NOT NULL AND \"FxObservedAtUtc\" <= \"AcceptedAtUtc\")");
+                        });
+                });
+
+            modelBuilder.Entity("KorridorX.Models.Compliance.ComplianceDailyLimitSubjectAssignment", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("AssignedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("AssignedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("AssignmentReason")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("CustomerType")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime?>("DeletedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("DeletedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("EvidenceReference")
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)");
+
+                    b.Property<bool>("IsActive")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(false);
+
+                    b.Property<bool>("IsDeleted")
+                        .HasColumnType("boolean");
+
+                    b.Property<Guid>("JurisdictionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("LastUpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("LastUpdatedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<long>("Revision")
+                        .IsConcurrencyToken()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasDefaultValue(1L);
+
+                    b.Property<Guid>("SubjectId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("SubjectType")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid?>("TenantBusinessProfileId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("JurisdictionId");
+
+                    b.HasIndex("TenantBusinessProfileId");
+
+                    b.HasIndex("SubjectType", "SubjectId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_DailyLimitAssignments_Subject");
+
+                    b.ToTable("ComplianceDailyLimitSubjectAssignments", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_DailyLimitAssignments_Review", "NOT \"IsActive\" OR (\"AssignedByUserId\" IS NOT NULL AND \"AssignedByUserId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"AssignedAtUtc\" IS NOT NULL AND \"AssignmentReason\" IS NOT NULL AND length(trim(\"AssignmentReason\")) > 0 AND \"EvidenceReference\" IS NOT NULL AND length(trim(\"EvidenceReference\")) > 0)");
+
+                            t.HasCheckConstraint("CK_DailyLimitAssignments_Subject", "(\"SubjectType\" = 1 AND \"TenantBusinessProfileId\" IS NULL AND \"CustomerType\" = 1) OR (\"SubjectType\" = 2 AND \"TenantBusinessProfileId\" = \"SubjectId\" AND \"TenantBusinessProfileId\" IS NOT NULL AND \"CustomerType\" = 2) OR (\"SubjectType\" = 3 AND \"TenantBusinessProfileId\" IS NOT NULL AND \"CustomerType\" IN (1, 2))");
+
+                            t.HasCheckConstraint("CK_DailyLimitAssignments_SubjectId", "\"SubjectId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"Revision\" >= 1");
+                        });
+                });
+
+            modelBuilder.Entity("KorridorX.Models.Compliance.ComplianceDailyLimitUsage", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<decimal>("ConsumedAmount")
+                        .HasPrecision(36, 18)
+                        .HasColumnType("numeric(36,18)");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("CustomerType")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime?>("DeletedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("DeletedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<bool>("IsDeleted")
+                        .HasColumnType("boolean");
+
+                    b.Property<Guid>("JurisdictionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("LastUpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("LastUpdatedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("OpeningPolicyVersionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ReferenceCurrencyCode")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)");
+
+                    b.Property<decimal>("ReservedAmount")
+                        .HasPrecision(36, 18)
+                        .HasColumnType("numeric(36,18)");
+
+                    b.Property<long>("Revision")
+                        .IsConcurrencyToken()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasDefaultValue(1L);
+
+                    b.Property<Guid>("SubjectId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("SubjectType")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid?>("TenantBusinessProfileId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("TimeZoneId")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)");
+
+                    b.Property<DateOnly>("UsageDate")
+                        .HasColumnType("date");
+
+                    b.Property<DateTime>("WindowEndUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime>("WindowStartUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("JurisdictionId");
+
+                    b.HasIndex("OpeningPolicyVersionId");
+
+                    b.HasIndex("ReferenceCurrencyCode");
+
+                    b.HasIndex("TenantBusinessProfileId", "UsageDate")
+                        .HasDatabaseName("IX_DailyLimitUsages_TenantDate");
+
+                    b.HasIndex("SubjectType", "SubjectId", "UsageDate")
+                        .IsUnique()
+                        .HasDatabaseName("UX_DailyLimitUsages_SubjectDate");
+
+                    b.ToTable("ComplianceDailyLimitUsages", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_DailyLimitUsages_Amounts", "\"ReservedAmount\" >= 0 AND \"ConsumedAmount\" >= 0 AND \"Revision\" >= 1");
+
+                            t.HasCheckConstraint("CK_DailyLimitUsages_Subject", "(\"SubjectType\" = 1 AND \"TenantBusinessProfileId\" IS NULL AND \"CustomerType\" = 1) OR (\"SubjectType\" = 2 AND \"TenantBusinessProfileId\" IS NOT NULL AND \"TenantBusinessProfileId\" = \"SubjectId\" AND \"CustomerType\" = 2) OR (\"SubjectType\" = 3 AND \"TenantBusinessProfileId\" IS NOT NULL AND \"CustomerType\" IN (1, 2))");
+
+                            t.HasCheckConstraint("CK_DailyLimitUsages_SubjectId", "\"SubjectId\" <> '00000000-0000-0000-0000-000000000000'::uuid");
+
+                            t.HasCheckConstraint("CK_DailyLimitUsages_Window", "\"WindowEndUtc\" > \"WindowStartUtc\"");
+
+                            t.HasCheckConstraint("CK_DailyLimitUsages_Zone", "length(trim(\"TimeZoneId\")) > 0");
+                        });
+                });
+
+            modelBuilder.Entity("KorridorX.Models.Compliance.ComplianceJurisdiction", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Code")
+                        .IsRequired()
+                        .HasMaxLength(50)
+                        .HasColumnType("character varying(50)");
+
+                    b.Property<string>("CountryCode")
+                        .IsRequired()
+                        .HasMaxLength(10)
+                        .HasColumnType("character varying(10)");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("DeletedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("DeletedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<bool>("IsActive")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(false);
+
+                    b.Property<bool>("IsDeleted")
+                        .HasColumnType("boolean");
+
+                    b.Property<DateTime?>("LastUpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("LastUpdatedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(150)
+                        .HasColumnType("character varying(150)");
+
+                    b.Property<long>("Revision")
+                        .IsConcurrencyToken()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasDefaultValue(1L);
+
+                    b.Property<string>("TimeZoneId")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Code")
+                        .IsUnique();
+
+                    b.HasIndex("CountryCode", "IsActive");
+
+                    b.ToTable("ComplianceJurisdictions", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_ComplianceJurisdictions_Code", "length(trim(\"Code\")) > 0 AND length(trim(\"Name\")) > 0");
+
+                            t.HasCheckConstraint("CK_ComplianceJurisdictions_Revision", "\"Revision\" >= 1");
+
+                            t.HasCheckConstraint("CK_ComplianceJurisdictions_Zone", "length(trim(\"TimeZoneId\")) > 0");
+                        });
                 });
 
             modelBuilder.Entity("KorridorX.Models.Compliance.ComplianceLimit", b =>
@@ -2599,6 +3441,246 @@ namespace KorridorX.Migrations
                     b.HasIndex("RecipientId", "SubjectType", "ScreenedAt");
 
                     b.ToTable("ScreeningRecords");
+                });
+
+            modelBuilder.Entity("KorridorX.Models.Compliance.SignaVerificationAttempt", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("AmlMatchTypesJson")
+                        .IsRequired()
+                        .HasColumnType("jsonb");
+
+                    b.Property<string>("AmlStatus")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<DateTime?>("AssociatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("AssociationStartedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("AssociationStatus")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(1);
+
+                    b.Property<int>("AttemptNumber")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(1);
+
+                    b.Property<DateTime?>("CompletedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("ComplianceCaseId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ConnectionFingerprint")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("CreateRequestFingerprint")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("CreateRequestJson")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("CustomerProfileId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("CustomerReference")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)");
+
+                    b.Property<DateTime?>("DeletedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("DeletedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("IdempotencyKey")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)");
+
+                    b.Property<bool>("IsCurrent")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(true);
+
+                    b.Property<bool>("IsDeleted")
+                        .HasColumnType("boolean");
+
+                    b.Property<Guid>("KycApplicationId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("LastErrorCode")
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)");
+
+                    b.Property<DateTime?>("LastProviderEventAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("LastReconciledAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("LastUpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("LastUpdatedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("NextReconcileAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("OperationLeaseOwner")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("OperationLeasePurpose")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<DateTime?>("OperationLeaseUntilUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("ProviderBusinessId")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<int>("ProviderCode")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(1);
+
+                    b.Property<string>("ProviderCustomerId")
+                        .HasMaxLength(150)
+                        .HasColumnType("character varying(150)");
+
+                    b.Property<Guid?>("ProviderCustomerMappingId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ProviderSessionId")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("RejectionType")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<string>("RequirementsJson")
+                        .IsRequired()
+                        .HasColumnType("jsonb");
+
+                    b.Property<int>("RetryCount")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0);
+
+                    b.Property<long>("Revision")
+                        .IsConcurrencyToken()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasDefaultValue(1L);
+
+                    b.Property<string>("SafeLastError")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)");
+
+                    b.Property<string>("SafeRejectionReason")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)");
+
+                    b.Property<DateTime?>("SessionCreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("SessionExpiresAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("SessionStatus")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(1);
+
+                    b.Property<DateTime?>("VerificationLinkExpiresAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ComplianceCaseId");
+
+                    b.HasIndex("KycApplicationId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SignaAttempts_CurrentApplication")
+                        .HasFilter("\"IsCurrent\" = TRUE");
+
+                    b.HasIndex("OperationLeaseUntilUtc");
+
+                    b.HasIndex("ProviderCustomerMappingId");
+
+                    b.HasIndex("CustomerProfileId", "CreatedAt")
+                        .HasDatabaseName("IX_SignaAttempts_CustomerCreated");
+
+                    b.HasIndex("IsCurrent", "NextReconcileAtUtc")
+                        .HasDatabaseName("IX_SignaAttempts_Reconciliation");
+
+                    b.HasIndex("KycApplicationId", "AttemptNumber")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SignaAttempts_ApplicationAttempt");
+
+                    b.HasIndex("ProviderCode", "ConnectionFingerprint", "IdempotencyKey")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SignaAttempts_ConnectionIdempotency");
+
+                    b.HasIndex("ProviderCode", "ConnectionFingerprint", "ProviderSessionId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_SignaAttempts_ConnectionSession")
+                        .HasFilter("\"ProviderSessionId\" IS NOT NULL");
+
+                    b.ToTable("SignaVerificationAttempts", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_SignaAttempts_AmlShape", "jsonb_typeof(\"AmlMatchTypesJson\") = 'array'");
+
+                            t.HasCheckConstraint("CK_SignaAttempts_AmlState", "\"AmlStatus\" IS NULL OR \"AmlStatus\" IN ('PENDING', 'CLEAR', 'MATCH', 'NOT_PERFORMED', 'UNKNOWN')");
+
+                            t.HasCheckConstraint("CK_SignaAttempts_AssociatedCustomer", "\"AssociationStatus\" NOT IN (4, 7) OR (\"ProviderCustomerMappingId\" IS NOT NULL AND \"ProviderCustomerId\" IS NOT NULL AND length(trim(\"ProviderCustomerId\")) > 0 AND \"AssociatedAtUtc\" IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_SignaAttempts_AssociationState", "\"AssociationStatus\" IN (1, 2, 3, 4, 5, 6, 7, 8)");
+
+                            t.HasCheckConstraint("CK_SignaAttempts_Counts", "\"AttemptNumber\" >= 1 AND \"Revision\" >= 1 AND \"RetryCount\" >= 0");
+
+                            t.HasCheckConstraint("CK_SignaAttempts_CreateRequest", "jsonb_typeof(\"CreateRequestJson\"::jsonb) = 'object'");
+
+                            t.HasCheckConstraint("CK_SignaAttempts_Fingerprints", "\"ConnectionFingerprint\" ~ '^[A-Fa-f0-9]{64}$' AND \"CreateRequestFingerprint\" ~ '^[A-Fa-f0-9]{64}$'");
+
+                            t.HasCheckConstraint("CK_SignaAttempts_Lease", "(\"OperationLeaseOwner\" IS NULL AND \"OperationLeaseUntilUtc\" IS NULL AND \"OperationLeasePurpose\" IS NULL) OR (\"OperationLeaseOwner\" IS NOT NULL AND \"OperationLeaseOwner\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"OperationLeaseUntilUtc\" IS NOT NULL AND \"OperationLeasePurpose\" IS NOT NULL AND length(trim(\"OperationLeasePurpose\")) > 0)");
+
+                            t.HasCheckConstraint("CK_SignaAttempts_Provider", "\"ProviderCode\" = 1");
+
+                            t.HasCheckConstraint("CK_SignaAttempts_References", "length(trim(\"CustomerReference\")) > 0 AND length(trim(\"IdempotencyKey\")) > 0");
+
+                            t.HasCheckConstraint("CK_SignaAttempts_Rejection", "\"RejectionType\" IS NULL OR \"RejectionType\" IN ('FINAL', 'RETRYABLE')");
+
+                            t.HasCheckConstraint("CK_SignaAttempts_Requirements", "CASE WHEN jsonb_typeof(\"RequirementsJson\") = 'array' THEN jsonb_array_length(\"RequirementsJson\") BETWEEN 1 AND 5 ELSE FALSE END");
+
+                            t.HasCheckConstraint("CK_SignaAttempts_SessionBinding", "\"ProviderSessionId\" IS NULL OR (length(trim(\"ProviderSessionId\")) > 0 AND \"ProviderBusinessId\" IS NOT NULL AND length(trim(\"ProviderBusinessId\")) > 0)");
+
+                            t.HasCheckConstraint("CK_SignaAttempts_SessionState", "\"SessionStatus\" IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 99)");
+                        });
                 });
 
             modelBuilder.Entity("KorridorX.Models.Customers.BusinessInvitation", b =>
@@ -8916,6 +9998,9 @@ namespace KorridorX.Migrations
                     b.Property<DateTime>("AttemptedAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<Guid?>("ComplianceDailyLimitReservationId")
+                        .HasColumnType("uuid");
+
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -8956,9 +10041,14 @@ namespace KorridorX.Migrations
 
                     b.HasIndex("AttemptedAt");
 
+                    b.HasIndex("ComplianceDailyLimitReservationId");
+
                     b.HasIndex("PayoutId");
 
-                    b.ToTable("PayoutAttempts");
+                    b.ToTable("PayoutAttempts", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_PayoutAttempts_DailyLimitReceipt", "\"ComplianceDailyLimitReservationId\" IS NULL OR \"ComplianceDailyLimitReservationId\" <> '00000000-0000-0000-0000-000000000000'::uuid");
+                        });
                 });
 
             modelBuilder.Entity("KorridorX.Models.Payments.ProviderCollectionCreditClaim", b =>
@@ -12216,6 +13306,38 @@ namespace KorridorX.Migrations
                     b.Navigation("BusinessKybApplication");
                 });
 
+            modelBuilder.Entity("KorridorX.Models.Compliance.BusinessOwnerSignaAttempt", b =>
+                {
+                    b.HasOne("KorridorX.Models.Compliance.BusinessBeneficialOwner", null)
+                        .WithMany()
+                        .HasForeignKey("BusinessBeneficialOwnerId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("KorridorX.Models.Compliance.BusinessKybApplication", null)
+                        .WithMany()
+                        .HasForeignKey("BusinessKybApplicationId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("KorridorX.Models.Customers.BusinessProfile", null)
+                        .WithMany()
+                        .HasForeignKey("BusinessProfileId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("KorridorX.Models.Compliance.ComplianceCase", null)
+                        .WithMany()
+                        .HasForeignKey("ComplianceCaseId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("KorridorX.Models.Providers.ProviderCustomer", null)
+                        .WithMany()
+                        .HasForeignKey("ProviderCustomerMappingId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("KorridorX.Models.Compliance.ComplianceCase", b =>
                 {
                     b.HasOne("KorridorX.Models.Compliance.AmlFlag", "AmlFlag")
@@ -12312,6 +13434,102 @@ namespace KorridorX.Migrations
                     b.Navigation("CustomerProfile");
 
                     b.Navigation("Transfer");
+                });
+
+            modelBuilder.Entity("KorridorX.Models.Compliance.ComplianceDailyLimitPolicyVersion", b =>
+                {
+                    b.HasOne("KorridorX.Models.Compliance.ComplianceJurisdiction", null)
+                        .WithMany()
+                        .HasForeignKey("JurisdictionId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("KorridorX.Models.Lookups.Asset", null)
+                        .WithMany()
+                        .HasForeignKey("ReferenceCurrencyCode")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("KorridorX.Models.Compliance.ComplianceDailyLimitReservation", b =>
+                {
+                    b.HasOne("KorridorX.Models.Fx.FxRateObservation", null)
+                        .WithMany()
+                        .HasForeignKey("FxRateObservationId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("KorridorX.Models.Compliance.ComplianceDailyLimitPolicyVersion", null)
+                        .WithMany()
+                        .HasForeignKey("PolicyVersionId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("KorridorX.Models.Lookups.Asset", null)
+                        .WithMany()
+                        .HasForeignKey("ReferenceCurrencyCode")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("KorridorX.Models.Lookups.Asset", null)
+                        .WithMany()
+                        .HasForeignKey("SourceCurrencyCode")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("KorridorX.Models.Compliance.ComplianceDailyLimitUsage", null)
+                        .WithMany()
+                        .HasForeignKey("UsageId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("KorridorX.Models.Compliance.ComplianceDailyLimitSubjectAssignment", b =>
+                {
+                    b.HasOne("KorridorX.Models.Compliance.ComplianceJurisdiction", null)
+                        .WithMany()
+                        .HasForeignKey("JurisdictionId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("KorridorX.Models.Customers.BusinessProfile", null)
+                        .WithMany()
+                        .HasForeignKey("TenantBusinessProfileId")
+                        .OnDelete(DeleteBehavior.Restrict);
+                });
+
+            modelBuilder.Entity("KorridorX.Models.Compliance.ComplianceDailyLimitUsage", b =>
+                {
+                    b.HasOne("KorridorX.Models.Compliance.ComplianceJurisdiction", null)
+                        .WithMany()
+                        .HasForeignKey("JurisdictionId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("KorridorX.Models.Compliance.ComplianceDailyLimitPolicyVersion", null)
+                        .WithMany()
+                        .HasForeignKey("OpeningPolicyVersionId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("KorridorX.Models.Lookups.Asset", null)
+                        .WithMany()
+                        .HasForeignKey("ReferenceCurrencyCode")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("KorridorX.Models.Customers.BusinessProfile", null)
+                        .WithMany()
+                        .HasForeignKey("TenantBusinessProfileId")
+                        .OnDelete(DeleteBehavior.Restrict);
+                });
+
+            modelBuilder.Entity("KorridorX.Models.Compliance.ComplianceJurisdiction", b =>
+                {
+                    b.HasOne("KorridorX.Models.Lookups.Country", null)
+                        .WithMany()
+                        .HasForeignKey("CountryCode")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("KorridorX.Models.Compliance.KycApplication", b =>
@@ -12440,6 +13658,31 @@ namespace KorridorX.Migrations
                     b.Navigation("Recipient");
 
                     b.Navigation("Transfer");
+                });
+
+            modelBuilder.Entity("KorridorX.Models.Compliance.SignaVerificationAttempt", b =>
+                {
+                    b.HasOne("KorridorX.Models.Compliance.ComplianceCase", null)
+                        .WithMany()
+                        .HasForeignKey("ComplianceCaseId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("KorridorX.Models.Customers.CustomerProfile", null)
+                        .WithMany()
+                        .HasForeignKey("CustomerProfileId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("KorridorX.Models.Compliance.KycApplication", null)
+                        .WithMany()
+                        .HasForeignKey("KycApplicationId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("KorridorX.Models.Providers.ProviderCustomer", null)
+                        .WithMany()
+                        .HasForeignKey("ProviderCustomerMappingId")
+                        .OnDelete(DeleteBehavior.Restrict);
                 });
 
             modelBuilder.Entity("KorridorX.Models.Customers.BusinessInvitation", b =>
@@ -13579,6 +14822,11 @@ namespace KorridorX.Migrations
 
             modelBuilder.Entity("KorridorX.Models.Payments.PayoutAttempt", b =>
                 {
+                    b.HasOne("KorridorX.Models.Compliance.ComplianceDailyLimitReservation", null)
+                        .WithMany()
+                        .HasForeignKey("ComplianceDailyLimitReservationId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.HasOne("KorridorX.Models.Payments.Payout", "Payout")
                         .WithMany("Attempts")
                         .HasForeignKey("PayoutId")

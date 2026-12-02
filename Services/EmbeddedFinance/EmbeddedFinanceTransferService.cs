@@ -29,6 +29,7 @@ public sealed class EmbeddedFinanceTransferService : IEmbeddedFinanceTransferSer
     private readonly IFinancialReservationService _reservations;
     private readonly ITransferStatusService _transferStatus;
     private readonly IComplianceLimitService _limits;
+    private readonly IComplianceDailyLimitService _dailyLimits;
     private readonly IPayoutService _payouts;
     private readonly IReferenceGenerator _references;
     private readonly IEmbeddedWebhookPublisher _webhooks;
@@ -41,6 +42,7 @@ public sealed class EmbeddedFinanceTransferService : IEmbeddedFinanceTransferSer
         IFinancialReservationService reservations,
         ITransferStatusService transferStatus,
         IComplianceLimitService limits,
+        IComplianceDailyLimitService dailyLimits,
         IPayoutService payouts,
         IReferenceGenerator references,
         IEmbeddedWebhookPublisher webhooks,
@@ -52,12 +54,21 @@ public sealed class EmbeddedFinanceTransferService : IEmbeddedFinanceTransferSer
         _reservations = reservations;
         _transferStatus = transferStatus;
         _limits = limits;
+        _dailyLimits = dailyLimits;
         _payouts = payouts;
         _references = references;
         _webhooks = webhooks;
         _liveRates = liveRates;
         _remittanceProvider = remittanceProvider;
     }
+
+    public EmbeddedFinanceTransferService(AppDbContext db, IEmbeddedFinanceContextAccessor context,
+        IFinancialReservationService reservations, ITransferStatusService transferStatus,
+        IComplianceLimitService limits, IPayoutService payouts, IReferenceGenerator references,
+        IEmbeddedWebhookPublisher webhooks, ILiveFxRateService liveRates,
+        IRemittanceProvider remittanceProvider) : this(db, context, reservations, transferStatus,
+            limits, DisabledDailyLimitService.Instance, payouts, references, webhooks, liveRates,
+            remittanceProvider) { }
 
     public async Task<TransferQuoteDto> CreateQuoteAsync(
         Guid businessCustomerId,
@@ -382,11 +393,65 @@ public sealed class EmbeddedFinanceTransferService : IEmbeddedFinanceTransferSer
             Status = TransferStatus.Draft
         };
 
-        await _limits.EnsureWithinLimitsAsync(transfer, ct);
+        // The embedded customer is the financial subject. The tenant identifies
+        // its business context; it does not turn every embedded customer into a company.
+        // Prepare before tracking financial changes: reference FX may save its own observation.
+        var preparation = await _dailyLimits.PrepareAsync(
+            ComplianceDailyLimitTransferPolicy.Subject(transfer),
+            ComplianceDailyLimitOperationType.Transfer, transfer.Id,
+            transfer.SourceCurrencyCode, transfer.SourceAmount, ct);
 
         try
         {
             await using var tx = await _db.Database.BeginTransactionAsync(ct);
+            if (_db.Database.IsRelational())
+            {
+                var operationKey = $"EmbeddedTransfer:{principal.ApiApplicationId:N}:{key}";
+                await _db.Database.ExecuteSqlInterpolatedAsync(
+                    $"SELECT pg_advisory_xact_lock(hashtextextended({operationKey}, 0))", ct);
+                var raced = await RecoverConcurrentIdempotentTransferAsync(principal.ApiApplicationId,
+                    principal.BusinessProfileId, businessCustomerId, key, requestHash, ct);
+                if (raced is not null)
+                {
+                    await tx.CommitAsync(ct);
+                    return raced;
+                }
+            }
+            ComplianceDailyLimitTransferPolicy.ValidatePreparation(preparation, transfer);
+            _ = await _dailyLimits.ReserveAsync(preparation, ct: ct);
+            // Legacy checks stage ComplianceCheck entities, so keep them after
+            // reference preparation and inside the same acceptance transaction.
+            await _limits.EnsureWithinLimitsAsync(transfer, ct);
+            if (_db.Database.IsRelational())
+            {
+                _ = await _db.TransferQuotes.FromSqlInterpolated(
+                    $"SELECT * FROM \"TransferQuotes\" WHERE \"Id\" = {quote.Id} FOR UPDATE").SingleAsync(ct);
+                await _db.Entry(quote).ReloadAsync(ct);
+            }
+            if (quote.IsUsed || quote.IsExpired || quote.BusinessProfileId != principal.BusinessProfileId ||
+                quote.BusinessCustomerId != customer.Id || quote.SourceFinancialAccountId != financialAccount.Id ||
+                quote.SourceCountryCode != transfer.SourceCountryCode ||
+                quote.DestinationCountryCode != transfer.DestinationCountryCode ||
+                quote.SourceCurrencyCode != transfer.SourceCurrencyCode ||
+                quote.DestinationCurrencyCode != transfer.DestinationCurrencyCode ||
+                quote.TransferType != transfer.TransferType || quote.SourceAmount != transfer.SourceAmount ||
+                quote.DestinationAmount != transfer.DestinationAmount || quote.FeeAmount != transfer.FeeAmount ||
+                quote.FeeCurrencyCode != transfer.FeeCurrencyCode || quote.TotalPayableAmount != transfer.TotalPayableAmount ||
+                quote.ProviderRate != transfer.ProviderRate || quote.CustomerRate != transfer.CustomerRate ||
+                quote.ProviderCode != transfer.ProviderCode)
+                throw new InvalidOperationException("The embedded transfer quote changed or expired before acceptance. Request a new quote.");
+            // Keep the shared subject/day gate before the source wallet lock.
+            if (_db.Database.IsRelational())
+            {
+                _ = await _db.FinancialAccounts.FromSqlInterpolated(
+                    $"SELECT * FROM \"FinancialAccounts\" WHERE \"Id\" = {financialAccount.Id} FOR UPDATE").SingleAsync(ct);
+                await _db.Entry(financialAccount).ReloadAsync(ct);
+            }
+            if (financialAccount.IsDeleted || financialAccount.OwnerType != FinancialAccountOwnerType.BusinessCustomer ||
+                financialAccount.OwnerId != customer.Id || financialAccount.AccountType != FinancialAccountType.Customer ||
+                financialAccount.Status != FinancialAccountStatus.Active ||
+                financialAccount.AssetCode != transfer.SourceCurrencyCode)
+                throw new InvalidOperationException("The embedded source account became ineligible before acceptance.");
             _db.Transfers.Add(transfer);
             _db.EmbeddedApiIdempotencyRecords.Add(new EmbeddedApiIdempotencyRecord
             {
@@ -593,11 +658,13 @@ public sealed class EmbeddedFinanceTransferService : IEmbeddedFinanceTransferSer
         if (!Enum.TryParse<ProviderCode>(providerCodeText, true, out var providerCode))
             throw new InvalidOperationException($"Provider '{providerCodeText}' is not supported for embedded transfers.");
 
-        var providerCustomer = await _db.ProviderCustomers.AsNoTracking().FirstOrDefaultAsync(x =>
-            x.ProviderCode == providerCode && x.BusinessCustomerId == businessCustomerId && !x.IsDeleted, ct)
-            ?? throw new InvalidOperationException("Embedded business customer has not completed provider onboarding for transfers.");
-
-        if (string.IsNullOrWhiteSpace(providerCustomer.ProviderCustomerId) || IsBlockedProviderStatus(providerCustomer.ProviderStatus))
+        var providerCustomers = await _db.ProviderCustomers.AsNoTracking().Where(x =>
+            x.ProviderCode == providerCode && x.BusinessCustomerId == businessCustomerId && !x.IsDeleted).ToListAsync(ct);
+        if (providerCustomers.Count != 1 || string.IsNullOrWhiteSpace(providerCustomers[0].ProviderCustomerId) ||
+            providerCustomers[0].CustomerProfileId is not null ||
+            providerCustomers[0].BusinessProfileId is Guid mappedBusiness &&
+                mappedBusiness != bankAccount.BusinessBeneficiary.BusinessProfileId ||
+            !string.Equals(providerCustomers[0].ProviderStatus?.Trim(), "VERIFIED", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Embedded business customer is not ready for payout with the selected provider.");
 
         var mapping = await _db.PayoutDestinationProviderMappings.AsNoTracking().FirstOrDefaultAsync(x =>
@@ -610,12 +677,6 @@ public sealed class EmbeddedFinanceTransferService : IEmbeddedFinanceTransferSer
         var verifiedName = mapping?.ProviderVerifiedAccountName ?? bankAccount.ProviderVerifiedAccountName;
         if (!verified || string.IsNullOrWhiteSpace(providerBankId) || string.IsNullOrWhiteSpace(verifiedName))
             throw new InvalidOperationException("Business beneficiary bank account is not verified for the selected payout provider.");
-    }
-
-    private static bool IsBlockedProviderStatus(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value)) return false;
-        return value.Trim().ToUpperInvariant() is "FAILED" or "REJECTED" or "SUSPENDED" or "DISABLED" or "CLOSED" or "BLOCKED";
     }
 
     private async Task EnsureCorridorAsync(

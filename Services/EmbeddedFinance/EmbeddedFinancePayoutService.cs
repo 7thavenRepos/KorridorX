@@ -27,12 +27,10 @@ public sealed class EmbeddedFinancePayoutService : IEmbeddedFinancePayoutService
     private readonly AppDbContext _db;
     private readonly IEmbeddedFinanceContextAccessor _context;
     private readonly IFinancialReservationService _reservations;
-    private readonly IOutboundFundsRestrictionService? _outboundFundsRestrictions;
     private readonly IRemittanceProvider _provider;
-    private readonly IPayoutStatusService _payoutStatus;
-    private readonly IEmbeddedPayoutSettlementService _settlement;
     private readonly IEmbeddedWebhookPublisher _webhooks;
-    private readonly IProviderWalletResolver _wallets;
+    private readonly IComplianceDailyLimitService _dailyLimits;
+    private readonly EmbeddedFinancePayoutDispatcher _dispatcher;
 
     public EmbeddedFinancePayoutService(
         AppDbContext db,
@@ -43,18 +41,28 @@ public sealed class EmbeddedFinancePayoutService : IEmbeddedFinancePayoutService
         IEmbeddedPayoutSettlementService settlement,
         IEmbeddedWebhookPublisher webhooks,
         IProviderWalletResolver wallets,
+        IComplianceDailyLimitService dailyLimits,
+        EmbeddedFinancePayoutDispatcher dispatcher,
         IOutboundFundsRestrictionService? outboundFundsRestrictions = null)
     {
         _db = db;
         _context = context;
         _reservations = reservations;
-        _outboundFundsRestrictions = outboundFundsRestrictions;
         _provider = provider;
-        _payoutStatus = payoutStatus;
-        _settlement = settlement;
         _webhooks = webhooks;
-        _wallets = wallets;
+        _dailyLimits = dailyLimits;
+        _dispatcher = dispatcher;
     }
+
+    public EmbeddedFinancePayoutService(AppDbContext db, IEmbeddedFinanceContextAccessor context,
+        IFinancialReservationService reservations, IRemittanceProvider provider,
+        IPayoutStatusService payoutStatus, IEmbeddedPayoutSettlementService settlement,
+        IEmbeddedWebhookPublisher webhooks, IProviderWalletResolver wallets,
+        IOutboundFundsRestrictionService? outboundFundsRestrictions = null)
+        : this(db, context, reservations, provider, payoutStatus, settlement, webhooks, wallets,
+            DisabledDailyLimitService.Instance,
+            new EmbeddedFinancePayoutDispatcher(db, provider, payoutStatus, settlement, wallets,
+                DisabledDailyLimitService.Instance, outboundFundsRestrictions), outboundFundsRestrictions) { }
 
     public async Task<PagedResult<EmbeddedPayoutDto>> GetPayoutsAsync(
         Guid businessCustomerId,
@@ -167,18 +175,16 @@ public sealed class EmbeddedFinancePayoutService : IEmbeddedFinancePayoutService
         var currency = account.AssetCode.ToUpperInvariant();
         var paymentMethod = ResolvePayoutMethod(currency);
 
-        var providerCustomer = await _db.ProviderCustomers
+        var providerCustomers = await _db.ProviderCustomers
             .AsNoTracking()
-            .FirstOrDefaultAsync(x =>
+            .Where(x =>
                 x.ProviderCode == _provider.ProviderCode &&
                 x.BusinessCustomerId == businessCustomerId &&
-                !x.IsDeleted,
-                ct)
-            ?? throw new InvalidOperationException(
-                "Business customer has not completed provider onboarding for payouts.");
-
-        if (string.IsNullOrWhiteSpace(providerCustomer.ProviderCustomerId) ||
-            IsBlockedProviderCustomerStatus(providerCustomer.ProviderStatus))
+                !x.IsDeleted).ToListAsync(ct);
+        if (providerCustomers.Count != 1 || string.IsNullOrWhiteSpace(providerCustomers[0].ProviderCustomerId) ||
+            providerCustomers[0].CustomerProfileId is not null ||
+            providerCustomers[0].BusinessProfileId is Guid mappedBusiness && mappedBusiness != customer.BusinessProfileId ||
+            !string.Equals(providerCustomers[0].ProviderStatus?.Trim(), "VERIFIED", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Business customer is not ready for payout with the selected provider.");
 
         var providerDestination = await _db.PayoutDestinationProviderMappings
@@ -253,10 +259,38 @@ public sealed class EmbeddedFinancePayoutService : IEmbeddedFinancePayoutService
             Status = PayoutStatus.Pending,
             ProviderCode = _provider.ProviderName
         };
+        var preparation = await _dailyLimits.PrepareAsync(
+            new(ComplianceDailyLimitSubjectType.BusinessCustomer, customer.Id, customer.BusinessProfileId),
+            ComplianceDailyLimitOperationType.EmbeddedPayout, payout.Id, payout.CurrencyCode, payout.Amount, ct);
+        ComplianceDailyLimitReservationReceipt? acceptedReceipt = null;
 
         try
         {
             await using var tx = await _db.Database.BeginTransactionAsync(ct);
+            if (_db.Database.IsRelational())
+            {
+                var operationKey = $"EmbeddedPayout:{principal.ApiApplicationId:N}:{key}";
+                await _db.Database.ExecuteSqlInterpolatedAsync(
+                    $"SELECT pg_advisory_xact_lock(hashtextextended({operationKey}, 0))", ct);
+                var raced = await RecoverConcurrentIdempotentPayoutAsync(
+                    principal.ApiApplicationId, businessCustomerId, key, hash, ct);
+                if (raced is not null)
+                {
+                    await tx.CommitAsync(ct);
+                    return raced;
+                }
+            }
+            acceptedReceipt = await _dailyLimits.ReserveAsync(preparation, ct: ct);
+            if (_db.Database.IsRelational())
+            {
+                _ = await _db.FinancialAccounts.FromSqlInterpolated(
+                    $"SELECT * FROM \"FinancialAccounts\" WHERE \"Id\" = {account.Id} FOR UPDATE").SingleAsync(ct);
+                await _db.Entry(account).ReloadAsync(ct);
+            }
+            if (account.IsDeleted || account.OwnerType != FinancialAccountOwnerType.BusinessCustomer || account.OwnerId != customer.Id ||
+                account.AccountType != FinancialAccountType.Customer || account.Status != FinancialAccountStatus.Active ||
+                account.AssetCode != currency)
+                throw new InvalidOperationException("The embedded payout source wallet changed before acceptance.");
             _db.Payouts.Add(payout);
             _db.EmbeddedApiIdempotencyRecords.Add(new EmbeddedApiIdempotencyRecord
             {
@@ -306,14 +340,9 @@ public sealed class EmbeddedFinancePayoutService : IEmbeddedFinancePayoutService
             throw;
         }
 
-        return await DispatchAsync(
-            payout.Id,
-            customer,
-            providerCustomer.ProviderCustomerId,
-            beneficiaryAccount,
-            providerDestination,
-            note,
-            ct);
+        await _dispatcher.DispatchCreatedAsync(payout.Id, acceptedReceipt?.ReservationId, note, ct);
+        var fresh = await _db.Payouts.AsNoTracking().SingleAsync(x => x.Id == payout.Id, ct);
+        return await ToDtoAsync(fresh, ct);
     }
 
     private async Task<EmbeddedPayoutDto?> RecoverConcurrentIdempotentPayoutAsync(
@@ -345,190 +374,6 @@ public sealed class EmbeddedFinancePayoutService : IEmbeddedFinancePayoutService
                 "Idempotent payout resource was not found after concurrent creation.");
 
         return await ToDtoAsync(existing, ct);
-    }
-
-    private async Task<EmbeddedPayoutDto> DispatchAsync(
-        Guid payoutId,
-        BusinessCustomer customer,
-        string providerCustomerId,
-        BusinessBeneficiaryBankAccount beneficiaryAccount,
-        PayoutDestinationProviderMapping? destination,
-        string? note,
-        CancellationToken ct)
-    {
-        var payout = await _db.Payouts.Include(x => x.Attempts)
-            .FirstAsync(x => x.Id == payoutId && !x.IsDeleted, ct);
-
-        var beneficiary = beneficiaryAccount.BusinessBeneficiary;
-        var names = SplitName(beneficiary.Name);
-        var firstName = string.IsNullOrWhiteSpace(beneficiary.ContactFirstName)
-            ? names.FirstName : beneficiary.ContactFirstName.Trim();
-        var lastName = string.IsNullOrWhiteSpace(beneficiary.ContactLastName)
-            ? names.LastName : beneficiary.ContactLastName.Trim();
-
-        var walletId = await _wallets.SelectAsync("Payout", payout.Id, _provider.ProviderName,
-            payout.CurrencyCode, null, ProviderWalletResolver.Payout, payout.Attempts.Count > 0, ct);
-        var sanitized = JsonSerializer.Serialize(new
-        {
-            providerWalletId = walletId,
-            payoutId = payout.Id,
-            payout.Reference,
-            businessCustomerId = customer.Id,
-            financialAccountId = payout.FinancialAccountId,
-            amount = payout.Amount,
-            currency = payout.CurrencyCode,
-            payout.PaymentMethod,
-            beneficiaryId = beneficiary.Id,
-            beneficiaryBankAccountId = beneficiaryAccount.Id,
-            beneficiaryName = beneficiary.Name,
-            bankName = beneficiaryAccount.BankName,
-            accountNumber = Mask(beneficiaryAccount.AccountNumber)
-        });
-
-        var attempt = new PayoutAttempt
-        {
-            Payout = payout,
-            PayoutId = payout.Id,
-            Status = ProviderRequestStatus.Pending,
-            RequestPayloadJson = sanitized,
-            AttemptedAt = DateTime.UtcNow
-        };
-        payout.Attempts.Add(attempt);
-        await _db.SaveChangesAsync(ct);
-
-        try
-        {
-            if (_outboundFundsRestrictions is not null)
-            {
-                await _outboundFundsRestrictions.EnsureBusinessCustomerOutboundAllowedAsync(
-                    customer.Id,
-                    "embedded_finance_payout_provider_dispatch",
-                    ct);
-            }
-
-            var result = await _provider.InitiatePayoutAsync(
-                new RemittancePayoutRequest(
-                    null,
-                    payout.Id,
-                    payout.PaymentMethod,
-                    payout.Amount,
-                    payout.CurrencyCode,
-                    payout.CurrencyCode,
-                    providerCustomerId,
-                    walletId,
-                    firstName,
-                    lastName,
-                    beneficiary.Email,
-                    beneficiary.PhoneNumber,
-                    destination?.ProviderBankId ?? beneficiaryAccount.ProviderBankId,
-                    beneficiaryAccount.BankName,
-                    destination?.ProviderVerifiedAccountName
-                        ?? beneficiaryAccount.ProviderVerifiedAccountName
-                        ?? beneficiaryAccount.AccountName,
-                    beneficiaryAccount.AccountNumber,
-                    beneficiaryAccount.RoutingNumber,
-                    beneficiaryAccount.SortCode,
-                    beneficiaryAccount.Iban,
-                    beneficiaryAccount.SwiftBic,
-                    note ?? $"KorridorX embedded payout {payout.Reference}"),
-                ct);
-
-            await using var tx = await _db.Database.BeginTransactionAsync(ct);
-
-            var mappedStatus = MapProviderStatus(result.ProviderStatus);
-            var changed = _payoutStatus.ApplyTransition(
-                payout,
-                mappedStatus,
-                new PayoutStatusTransitionContext(
-                    Source: "EmbeddedApi",
-                    Reason: mappedStatus == PayoutStatus.Failed
-                        ? $"{_provider.ProviderName} rejected the payout."
-                        : $"Payout submitted to {_provider.ProviderName}.",
-                    ProviderPayoutId: result.ProviderTransactionId,
-                    ProviderReference: result.ProviderReference,
-                    InteracQuestion: result.InteracQuestion,
-                    InteracAnswer: result.InteracAnswer,
-                    ProviderRequestId: result.ProviderRequestLogId.ToString(),
-                    ProviderResponseId: result.ProviderTransactionId,
-                    RequestPayloadJson: sanitized,
-                    ResponsePayloadJson: result.RawResponseJson,
-                    OccurredAt: result.ProviderCreatedAt),
-                attempt);
-
-            await UpsertProviderTransactionAsync(
-                payout,
-                result.ProviderTransactionId,
-                result.ProviderReference,
-                result.ProviderStatus,
-                result.CurrencyCode,
-                result.Amount,
-                result.RawResponseJson,
-                result.ProviderCreatedAt,
-                ct);
-
-            await _settlement.ApplyStatusEffectAsync(payout, changed, ct);
-            await _db.SaveChangesAsync(ct);
-            await tx.CommitAsync(ct);
-
-            return await ToDtoAsync(payout, ct);
-        }
-        catch (ProviderIntegrationException ex)
-        {
-            await using var tx = await _db.Database.BeginTransactionAsync(ct);
-
-            var changed = _payoutStatus.ApplyTransition(
-                payout,
-                PayoutStatus.Failed,
-                new PayoutStatusTransitionContext(
-                    Source: "EmbeddedApi",
-                    Reason: ex.Message,
-                    ProviderRequestId: ex.RequestLogId?.ToString(),
-                    RequestPayloadJson: sanitized,
-                    ResponsePayloadJson: ex.ProviderResponse),
-                attempt);
-
-            await _settlement.ApplyStatusEffectAsync(payout, changed, ct);
-            await _db.SaveChangesAsync(ct);
-            await tx.CommitAsync(ct);
-            throw;
-        }
-    }
-
-    private async Task UpsertProviderTransactionAsync(
-        Payout payout,
-        string providerTransactionId,
-        string? providerReference,
-        string providerStatus,
-        string currencyCode,
-        decimal amount,
-        string rawPayload,
-        DateTime? providerCreatedAt,
-        CancellationToken ct)
-    {
-        var row = await _db.ProviderTransactions.FirstOrDefaultAsync(x =>
-            x.ProviderCode == _provider.ProviderCode &&
-            x.ProviderTransactionId == providerTransactionId, ct);
-
-        if (row is null)
-        {
-            row = new ProviderTransaction
-            {
-                ProviderCode = _provider.ProviderCode,
-                ProviderTransactionId = providerTransactionId,
-                TransactionType = "payout"
-            };
-            _db.ProviderTransactions.Add(row);
-        }
-
-        row.PayoutId = payout.Id;
-        row.ProviderReference = providerReference;
-        row.ProviderStatus = providerStatus;
-        row.CurrencyCode = currencyCode;
-        row.Amount = amount;
-        row.RawPayloadJson = rawPayload;
-        row.ProviderCreatedAt = providerCreatedAt;
-        row.LastSyncedAt = DateTime.UtcNow;
-        row.LastUpdatedAt = DateTime.UtcNow;
     }
 
     private async Task<EmbeddedPayoutDto> ToDtoAsync(Payout payout, CancellationToken ct)
@@ -580,7 +425,7 @@ public sealed class EmbeddedFinancePayoutService : IEmbeddedFinancePayoutService
             ct)
         ?? throw new InvalidOperationException("Business customer not found.");
 
-    private static PaymentMethod ResolvePayoutMethod(string currencyCode) =>
+    internal static PaymentMethod ResolvePayoutMethod(string currencyCode) =>
         currencyCode.ToUpperInvariant() switch
         {
             "NGN" => PaymentMethod.BankTransfer,
@@ -589,7 +434,7 @@ public sealed class EmbeddedFinancePayoutService : IEmbeddedFinancePayoutService
                 $"Embedded payout is not configured for {currencyCode}.")
         };
 
-    private static void ValidateDestination(
+    internal static void ValidateDestination(
         PaymentMethod method,
         BusinessBeneficiaryBankAccount account,
         PayoutDestinationProviderMapping? mapping)
@@ -617,22 +462,6 @@ public sealed class EmbeddedFinancePayoutService : IEmbeddedFinancePayoutService
             throw new InvalidOperationException(
                 "Beneficiary email is required for an Interac payout.");
     }
-
-    private static bool IsBlockedProviderCustomerStatus(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value)) return false;
-        return value.Trim().ToUpperInvariant() is "FAILED" or "REJECTED" or "SUSPENDED" or "DISABLED" or "CLOSED" or "BLOCKED";
-    }
-
-    private static PayoutStatus MapProviderStatus(string status) =>
-        status.Trim().ToUpperInvariant() switch
-        {
-            "SUCCESSFUL" or "COMPLETED" => PayoutStatus.Successful,
-            "PROCESSING" => PayoutStatus.Processing,
-            "FAILED" or "REJECTED" => PayoutStatus.Failed,
-            "REVERSED" => PayoutStatus.Reversed,
-            _ => PayoutStatus.Initiated
-        };
 
     private static string NormalizeKey(string value)
     {
@@ -682,7 +511,7 @@ public sealed class EmbeddedFinancePayoutService : IEmbeddedFinancePayoutService
         return result;
     }
 
-    private static (string FirstName, string LastName) SplitName(string name)
+    internal static (string FirstName, string LastName) SplitName(string name)
     {
         var parts = name.Split(
             ' ',
@@ -692,10 +521,4 @@ public sealed class EmbeddedFinancePayoutService : IEmbeddedFinancePayoutService
         return (parts[0], string.Join(' ', parts.Skip(1)));
     }
 
-    private static string? Mask(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value))
-            return null;
-        return value.Length <= 4 ? "****" : $"***{value[^4..]}";
-    }
 }

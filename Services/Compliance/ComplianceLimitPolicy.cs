@@ -9,7 +9,8 @@ public static class ComplianceLimitPolicy
         decimal transferAmount,
         decimal dailyUsed,
         decimal monthlyUsed,
-        ComplianceLimit limit)
+        ComplianceLimit limit,
+        bool enforceLegacyDaily = true)
     {
         ArgumentNullException.ThrowIfNull(limit);
 
@@ -23,7 +24,7 @@ public static class ComplianceLimitPolicy
                 monthlyUsed);
         }
 
-        if (dailyUsed + transferAmount > limit.DailyLimit)
+        if (enforceLegacyDaily && dailyUsed + transferAmount > limit.DailyLimit)
         {
             return Denied(
                 "DAILY_LIMIT_EXCEEDED",

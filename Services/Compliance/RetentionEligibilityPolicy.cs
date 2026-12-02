@@ -19,6 +19,8 @@ public static class RetentionEligibilityPolicy
             RetentionRecordType.AuditLog or
             RetentionRecordType.ScreeningRecord or
             RetentionRecordType.ComplianceCase or
-            RetentionRecordType.RegulatoryReport;
+            RetentionRecordType.RegulatoryReport or
+            RetentionRecordType.SignaVerificationAttempt or
+            RetentionRecordType.BusinessOwnerSignaAttempt;
     }
 }

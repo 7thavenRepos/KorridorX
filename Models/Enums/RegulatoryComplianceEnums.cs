@@ -31,7 +31,9 @@ public enum RetentionRecordType
     AuditLog = 4,
     ScreeningRecord = 5,
     ComplianceCase = 6,
-    RegulatoryReport = 7
+    RegulatoryReport = 7,
+    SignaVerificationAttempt = 8,
+    BusinessOwnerSignaAttempt = 9
 }
 
 public enum RetentionAction

@@ -49,10 +49,15 @@ public class ComplianceGateService : IComplianceGateService
                 "An approved compliance profile is required before initiating money movement.");
         }
 
-        var providerCustomer = await _db.ProviderCustomers
+        if (await _db.ComplianceCases.AsNoTracking().Where(ComplianceCaseBlockingPolicy.BlockingCases)
+                .AnyAsync(x => x.CustomerProfileId == customerProfileId, ct))
+            throw new InvalidOperationException("This account requires a compliance review before money movement.");
+
+        var providerCustomers = await _db.ProviderCustomers
             .AsNoTracking()
             .Where(x =>
                 x.CustomerProfileId == customerProfileId &&
+                x.BusinessProfileId == null && x.BusinessCustomerId == null &&
                 x.ProviderCode == providerCode &&
                 !x.IsDeleted)
             .Select(x => new
@@ -60,15 +65,18 @@ public class ComplianceGateService : IComplianceGateService
                 x.ProviderCustomerId,
                 x.ProviderStatus
             })
-            .FirstOrDefaultAsync(ct);
+            .Take(2).ToListAsync(ct);
 
-        if (providerCustomer is null)
+        if (providerCustomers.Count != 1)
         {
             throw new InvalidOperationException(
-                "A provider customer record is required before initiating money movement.");
+                "Exactly one independent provider customer record is required before initiating money movement.");
         }
 
-        if (!string.Equals(providerCustomer.ProviderStatus, "VERIFIED", StringComparison.OrdinalIgnoreCase))
+        var providerCustomer = providerCustomers[0];
+
+        if (string.IsNullOrWhiteSpace(providerCustomer.ProviderCustomerId) ||
+            !string.Equals(providerCustomer.ProviderStatus, "VERIFIED", StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidOperationException(
                 "The provider customer must be VERIFIED before initiating money movement.");
@@ -115,10 +123,15 @@ public class ComplianceGateService : IComplianceGateService
                 "An approved business compliance application is required before initiating money movement.");
         }
 
-        var providerCustomer = await _db.ProviderCustomers
+        if (await _db.ComplianceCases.AsNoTracking().Where(ComplianceCaseBlockingPolicy.BlockingCases)
+                .AnyAsync(x => x.BusinessProfileId == businessProfileId, ct))
+            throw new InvalidOperationException("This business requires a compliance review before money movement.");
+
+        var providerCustomers = await _db.ProviderCustomers
             .AsNoTracking()
             .Where(x =>
                 x.BusinessProfileId == businessProfileId &&
+                x.CustomerProfileId == null && x.BusinessCustomerId == null &&
                 x.ProviderCode == providerCode &&
                 !x.IsDeleted)
             .Select(x => new
@@ -126,15 +139,18 @@ public class ComplianceGateService : IComplianceGateService
                 x.ProviderCustomerId,
                 x.ProviderStatus
             })
-            .FirstOrDefaultAsync(ct);
+            .Take(2).ToListAsync(ct);
 
-        if (providerCustomer is null)
+        if (providerCustomers.Count != 1)
         {
             throw new InvalidOperationException(
-                "A provider business customer record is required before initiating money movement.");
+                "Exactly one independent provider business customer record is required before initiating money movement.");
         }
 
-        if (!string.Equals(providerCustomer.ProviderStatus, "VERIFIED", StringComparison.OrdinalIgnoreCase))
+        var providerCustomer = providerCustomers[0];
+
+        if (string.IsNullOrWhiteSpace(providerCustomer.ProviderCustomerId) ||
+            !string.Equals(providerCustomer.ProviderStatus, "VERIFIED", StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidOperationException(
                 "The provider business customer must be VERIFIED before initiating money movement.");

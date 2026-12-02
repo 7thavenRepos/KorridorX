@@ -117,14 +117,21 @@ public class AppDbContext : IdentityDbContext<ApplicationUser, IdentityRole<Guid
 
     public DbSet<KycProfile> KycProfiles => Set<KycProfile>();
     public DbSet<KycApplication> KycApplications => Set<KycApplication>();
+    public DbSet<SignaVerificationAttempt> SignaVerificationAttempts => Set<SignaVerificationAttempt>();
     public DbSet<KycDocument> KycDocuments => Set<KycDocument>();
     public DbSet<BusinessKybApplication> BusinessKybApplications => Set<BusinessKybApplication>();
     public DbSet<BusinessBeneficialOwner> BusinessBeneficialOwners => Set<BusinessBeneficialOwner>();
+    public DbSet<BusinessOwnerSignaAttempt> BusinessOwnerSignaAttempts => Set<BusinessOwnerSignaAttempt>();
     public DbSet<BusinessKybDocument> BusinessKybDocuments => Set<BusinessKybDocument>();
     public DbSet<BusinessBeneficiary> BusinessBeneficiaries => Set<BusinessBeneficiary>();
     public DbSet<BusinessBeneficiaryBankAccount> BusinessBeneficiaryBankAccounts => Set<BusinessBeneficiaryBankAccount>();
     public DbSet<BusinessBeneficiaryMobileWallet> BusinessBeneficiaryMobileWallets => Set<BusinessBeneficiaryMobileWallet>();
     public DbSet<ComplianceLimit> ComplianceLimits => Set<ComplianceLimit>();
+    public DbSet<ComplianceJurisdiction> ComplianceJurisdictions => Set<ComplianceJurisdiction>();
+    public DbSet<ComplianceDailyLimitSubjectAssignment> ComplianceDailyLimitSubjectAssignments => Set<ComplianceDailyLimitSubjectAssignment>();
+    public DbSet<ComplianceDailyLimitPolicyVersion> ComplianceDailyLimitPolicyVersions => Set<ComplianceDailyLimitPolicyVersion>();
+    public DbSet<ComplianceDailyLimitUsage> ComplianceDailyLimitUsages => Set<ComplianceDailyLimitUsage>();
+    public DbSet<ComplianceDailyLimitReservation> ComplianceDailyLimitReservations => Set<ComplianceDailyLimitReservation>();
     public DbSet<OutboundFundsRestriction> OutboundFundsRestrictions => Set<OutboundFundsRestriction>();
     public DbSet<ComplianceCheck> ComplianceChecks => Set<ComplianceCheck>();
     public DbSet<AmlFlag> AmlFlags => Set<AmlFlag>();

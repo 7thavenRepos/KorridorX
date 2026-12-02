@@ -4,8 +4,11 @@ using KorridorX.Exceptions;
 using KorridorX.Models.Enums;
 using KorridorX.Models.Providers;
 using KorridorX.Models.Payments;
+using KorridorX.Models.EmbeddedFinance;
+using KorridorX.Models.WalletWithdrawals;
 using KorridorX.Providers.Remittance;
 using KorridorX.Services.Payments;
+using KorridorX.Services.EmbeddedFinance;
 using Microsoft.EntityFrameworkCore;
 
 namespace KorridorX.Services.Reconciliation;
@@ -21,6 +24,7 @@ public class ProviderReconciliationService : IProviderReconciliationService
     private readonly IRemittanceProvider _provider;
     private readonly ICollectionStatusService _collectionStatusService;
     private readonly IPayoutStatusService _payoutStatusService;
+    private readonly IEmbeddedPayoutSettlementService? _embeddedPayoutSettlement;
 
     public ProviderReconciliationService(
         AppDbContext db,
@@ -32,6 +36,15 @@ public class ProviderReconciliationService : IProviderReconciliationService
         _provider = provider;
         _collectionStatusService = collectionStatusService;
         _payoutStatusService = payoutStatusService;
+    }
+
+    public ProviderReconciliationService(
+        AppDbContext db, IRemittanceProvider provider,
+        ICollectionStatusService collectionStatusService, IPayoutStatusService payoutStatusService,
+        IEmbeddedPayoutSettlementService embeddedPayoutSettlement)
+        : this(db, provider, collectionStatusService, payoutStatusService)
+    {
+        _embeddedPayoutSettlement = embeddedPayoutSettlement ?? throw new ArgumentNullException(nameof(embeddedPayoutSettlement));
     }
 
     public async Task<ProviderReconciliationResult> ReconcilePendingAsync(
@@ -138,6 +151,10 @@ public class ProviderReconciliationService : IProviderReconciliationService
             providerTransaction.PayoutId,
             ct);
 
+        if (!string.Equals(providerTransaction.ProviderTransactionId, result.ProviderTransactionId, StringComparison.Ordinal))
+            throw new InvalidOperationException("Reconciliation returned a different provider transaction.");
+        await using var tx = await _db.Database.BeginTransactionAsync(ct);
+
         var changed = !string.Equals(
             providerTransaction.ProviderStatus,
             result.ProviderStatus,
@@ -169,6 +186,7 @@ public class ProviderReconciliationService : IProviderReconciliationService
         }
 
         await _db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
         return changed;
     }
 
@@ -309,18 +327,22 @@ public class ProviderReconciliationService : IProviderReconciliationService
             return;
         }
 
+        // The fiat withdrawal workflow verifies its own request/attempt and
+        // settles its FiatWalletWithdrawal-keyed financial hold using GET evidence.
+        if (payout.RelatedEntityType == nameof(FiatWalletWithdrawal)) return;
+
         var status = MapPayoutStatus(result.ProviderStatus);
         if (status == PayoutStatus.Successful)
         {
             ValidateMoney(payout.Amount, payout.CurrencyCode, result.Amount, result.CurrencyCode);
         }
 
-        var attempt = payout.Attempts.OrderByDescending(x => x.AttemptedAt).FirstOrDefault();
+        var attempt = PayoutAttemptCorrelationPolicy.Resolve(payout, result.ProviderTransactionId, result.ProviderReference);
 
-        if (payout.Status == status ||
+        if (attempt?.ComplianceDailyLimitReservationId is not null || payout.Status == status ||
             _payoutStatusService.CanTransition(payout.Status, status))
         {
-            _payoutStatusService.ApplyTransition(
+            var statusChanged = await _payoutStatusService.ApplyTransitionAsync(
                 payout,
                 status,
                 new PayoutStatusTransitionContext(
@@ -336,8 +358,12 @@ public class ProviderReconciliationService : IProviderReconciliationService
                         reconciliation = true,
                         providerStatus = result.ProviderStatus
                     }),
-                    OccurredAt: result.ProviderCreatedAt),
-                attempt);
+                    OccurredAt: result.ProviderCreatedAt,
+                    IsAuthoritativeProviderOutcome: true),
+                attempt, ct);
+            if (_embeddedPayoutSettlement is not null && payout.Purpose == PaymentOperationPurpose.Withdrawal &&
+                payout.ContextEntityType == nameof(BusinessCustomer) && payout.ContextEntityId.HasValue)
+                await _embeddedPayoutSettlement.ApplyStatusEffectAsync(payout, statusChanged, ct);
         }
     }
 

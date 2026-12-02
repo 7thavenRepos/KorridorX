@@ -30,6 +30,8 @@ namespace KorridorX.Services.BusinessTransfers;
 public class BusinessTransferService : IBusinessTransferService
 {
     private readonly AppDbContext _db;
+    private readonly IComplianceDailyLimitService _dailyLimits;
+    private readonly IComplianceGateService _complianceGate;
     private readonly IBusinessAccessService _accessService;
     private readonly IReferenceGenerator _referenceGenerator;
     private readonly ITransferStatusService _transferStatusService;
@@ -59,8 +61,31 @@ public class BusinessTransferService : IBusinessTransferService
         ILiveFxRateService liveRates,
         IRemittanceProvider remittanceProvider,
         IFinancialReservationService reservations)
+        : this(db, accessService, referenceGenerator, transferStatusService, fundingService, notifications, complianceLimitService, transferRiskService, screeningService, transactionMonitoringService, outboundFundsRestrictions, liveRates, remittanceProvider, reservations, DisabledDailyLimitService.Instance, new ComplianceGateService(db))
+    {
+    }
+
+    public BusinessTransferService(
+        AppDbContext db,
+        IBusinessAccessService accessService,
+        IReferenceGenerator referenceGenerator,
+        ITransferStatusService transferStatusService,
+        IBusinessFundingService fundingService,
+        INotificationQueueService notifications,
+        IComplianceLimitService complianceLimitService,
+        ITransferRiskService transferRiskService,
+        IComplianceScreeningService screeningService,
+        ITransactionMonitoringService transactionMonitoringService,
+        IOutboundFundsRestrictionService outboundFundsRestrictions,
+        ILiveFxRateService liveRates,
+        IRemittanceProvider remittanceProvider,
+        IFinancialReservationService reservations,
+        IComplianceDailyLimitService dailyLimits,
+        IComplianceGateService complianceGate)
     {
         _db = db;
+        _dailyLimits = dailyLimits ?? throw new ArgumentNullException(nameof(dailyLimits));
+        _complianceGate = complianceGate ?? throw new ArgumentNullException(nameof(complianceGate));
         _accessService = accessService;
         _referenceGenerator = referenceGenerator;
         _transferStatusService = transferStatusService;
@@ -241,6 +266,17 @@ public class BusinessTransferService : IBusinessTransferService
         if (!Enum.IsDefined(typeof(BusinessFundingSource), request.FundingSource))
             throw new InvalidOperationException("A valid business funding source is required.");
 
+        // Reference valuation performs any provider FX work before this acceptance
+        // transaction. Ownership and principal are revalidated from the quote below.
+        var valuationQuote = await _db.TransferQuotes.AsNoTracking().SingleOrDefaultAsync(x =>
+            x.Id == request.TransferQuoteId && x.BusinessProfileId == access.BusinessProfileId && !x.IsDeleted, ct)
+            ?? throw new InvalidOperationException("Business transfer quote not found.");
+        ValidateQuote(valuationQuote);
+        var operationId = Guid.NewGuid();
+        var dailyPreparation = await _dailyLimits.PrepareAsync(BusinessDailySubject(access.BusinessProfileId),
+            ComplianceDailyLimitOperationType.Transfer, operationId, valuationQuote.SourceCurrencyCode,
+            valuationQuote.SourceAmount, ct);
+
         await using var tx = await _db.Database.BeginTransactionAsync(ct);
 
         var quote = await _db.TransferQuotes
@@ -252,6 +288,9 @@ public class BusinessTransferService : IBusinessTransferService
             ?? throw new InvalidOperationException("Business transfer quote not found.");
 
         ValidateQuote(quote);
+        if (quote.SourceAmount != valuationQuote.SourceAmount ||
+            !string.Equals(quote.SourceCurrencyCode, valuationQuote.SourceCurrencyCode, StringComparison.Ordinal))
+            throw new InvalidOperationException("The transfer quote changed. Create a new quote before sending.");
 
         var interacEmail = quote.DestinationCurrencyCode == "CAD";
         if (interacEmail)
@@ -322,6 +361,7 @@ public class BusinessTransferService : IBusinessTransferService
 
         var transfer = new Transfer
         {
+            Id = operationId,
             Reference = await GenerateUniqueReferenceAsync(ct),
             BusinessProfileId = access.BusinessProfileId,
             BusinessBeneficiaryId = beneficiary.Id,
@@ -352,7 +392,9 @@ public class BusinessTransferService : IBusinessTransferService
             Status = TransferStatus.Draft
         };
 
+        await EnsureBusinessAcceptanceAsync(access.BusinessProfileId, ct);
         await _complianceLimitService.EnsureWithinLimitsAsync(transfer, ct);
+        await _dailyLimits.ReserveAsync(dailyPreparation, userId, ct);
 
         _db.Transfers.Add(transfer);
 
@@ -482,10 +524,7 @@ public class BusinessTransferService : IBusinessTransferService
         {
             // Payout dispatch claims Processing by updating this same row before
             // any provider POST. Whichever transaction wins makes the other stop.
-            var transfer = await _db.Transfers.FromSqlInterpolated(
-                $"SELECT * FROM \"Transfers\" WHERE \"Id\" = {transferId} AND \"BusinessProfileId\" = {access.BusinessProfileId} AND NOT \"IsDeleted\" FOR UPDATE")
-                .SingleOrDefaultAsync(ct)
-                ?? throw new InvalidOperationException("Business transfer not found.");
+            var transfer = await LockBusinessTransferAsync(access.BusinessProfileId, transferId, ct);
 
             if (transfer.Status != TransferStatus.Cancelled)
             {
@@ -494,6 +533,7 @@ public class BusinessTransferService : IBusinessTransferService
                     throw new InvalidOperationException(
                         "This transfer has entered processing or needs review and can no longer be cancelled here. Refresh its details or report a problem.");
 
+                await ReleaseUnexecutedDailyAsync(transfer, reason, userId, ct);
                 if (state.Reservation is not null)
                     await _reservations.ReleaseAsync(
                         state.Reservation.Id, transfer.TotalPayableAmount, reason, userId, ct);
@@ -580,6 +620,7 @@ public class BusinessTransferService : IBusinessTransferService
     {
         var access = await _accessService.EnsurePermissionAsync(userId, BusinessPermission.ApproveTransfers, ct);
         await using var tx = await _db.Database.BeginTransactionAsync(ct);
+        await LockBusinessTransferAsync(access.BusinessProfileId, transferId, ct);
 
         var transfer = await BusinessTransferQuery(access.BusinessProfileId)
             .FirstOrDefaultAsync(x => x.Id == transferId, ct)
@@ -603,6 +644,10 @@ public class BusinessTransferService : IBusinessTransferService
         {
             throw new InvalidOperationException("This user has already actioned the transfer approval.");
         }
+
+        await EnsureBusinessAcceptanceAsync(access.BusinessProfileId, ct);
+        await _dailyLimits.EnsureReservedAsync(ComplianceDailyLimitOperationType.Transfer, transfer.Id,
+            BusinessDailySubject(access.BusinessProfileId), transfer.SourceCurrencyCode, transfer.SourceAmount, ct);
 
         _db.BusinessApprovals.Add(new BusinessApproval
         {
@@ -662,6 +707,8 @@ public class BusinessTransferService : IBusinessTransferService
         var access = await _accessService.EnsurePermissionAsync(userId, BusinessPermission.ApproveTransfers, ct);
         var comment = Clean(request.Comment, 1000) ?? "Rejected by an authorized business approver.";
 
+        await using var tx = await _db.Database.BeginTransactionAsync(ct);
+        await LockBusinessTransferAsync(access.BusinessProfileId, transferId, ct);
         var transfer = await BusinessTransferQuery(access.BusinessProfileId)
             .FirstOrDefaultAsync(x => x.Id == transferId, ct)
             ?? throw new InvalidOperationException("Business transfer not found.");
@@ -710,6 +757,7 @@ public class BusinessTransferService : IBusinessTransferService
                 Title: "Transfer rejected",
                 Description: comment));
 
+        await ReleaseUnexecutedDailyAsync(transfer, comment, userId, ct);
         _fundingService.ReleaseTransferReservation(
             transfer,
             comment,
@@ -725,6 +773,7 @@ public class BusinessTransferService : IBusinessTransferService
             ct);
 
         await _db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
         return await GetTransferAsync(userId, transfer.Id, ct);
     }
 
@@ -767,6 +816,46 @@ public class BusinessTransferService : IBusinessTransferService
             rows.Sum(x => x.DestinationAmount),
             rows.GroupBy(x => x.SourceCurrencyCode).ToDictionary(x => x.Key, x => x.Sum(y => y.SourceAmount)),
             rows.GroupBy(x => x.DestinationCurrencyCode).ToDictionary(x => x.Key, x => x.Sum(y => y.DestinationAmount)));
+    }
+
+    private static ComplianceDailyLimitSubjectKey BusinessDailySubject(Guid businessProfileId) =>
+        new(ComplianceDailyLimitSubjectType.BusinessProfile, businessProfileId, businessProfileId);
+
+    private async Task EnsureBusinessAcceptanceAsync(Guid businessProfileId, CancellationToken ct)
+    {
+        if (_dailyLimits.IsEnabled)
+            await _complianceGate.EnsureBusinessCanInitiateMoneyMovementAsync(businessProfileId,
+                _remittanceProvider.ProviderCode, ct);
+    }
+
+    private async Task ReleaseUnexecutedDailyAsync(Transfer transfer, string reason, Guid actorId, CancellationToken ct)
+    {
+        if (await _db.Payouts.AsNoTracking().AnyAsync(x => x.TransferId == transfer.Id, ct))
+            throw new InvalidOperationException("This transfer has a payout attempt and requires reconciliation before cancellation or rejection.");
+        var receipt = await _dailyLimits.FindReservationAsync(ComplianceDailyLimitOperationType.Transfer, transfer.Id,
+            BusinessDailySubject(transfer.BusinessProfileId!.Value), transfer.SourceCurrencyCode, transfer.SourceAmount, ct);
+        if (receipt is null) return; // Cancelling an unmetered old instruction creates no outgoing exposure.
+        if (receipt.Status == ComplianceDailyLimitReservationStatus.Consumed)
+            throw new InvalidOperationException("This transfer has recorded outgoing execution and requires review.");
+        await _dailyLimits.ReleaseAsync(receipt.ReservationId, reason, actorId, ct);
+    }
+
+    private async Task<Transfer> LockBusinessTransferAsync(Guid businessProfileId, Guid transferId, CancellationToken ct)
+    {
+        // Daily subject/operation locks precede the transfer row on every caller.
+        // The detached facts are compared again after waiting for its row lock.
+        var snapshot = await _db.Transfers.AsNoTracking().SingleOrDefaultAsync(x =>
+            x.Id == transferId && x.BusinessProfileId == businessProfileId && !x.IsDeleted, ct)
+            ?? throw new InvalidOperationException("Business transfer not found.");
+        await _dailyLimits.FindReservationAsync(ComplianceDailyLimitOperationType.Transfer, transferId,
+            BusinessDailySubject(businessProfileId), snapshot.SourceCurrencyCode, snapshot.SourceAmount, ct);
+        _db.ChangeTracker.Clear();
+        var transfer = await _db.Transfers.FromSqlInterpolated(
+            $"SELECT * FROM \"Transfers\" WHERE \"Id\" = {transferId} AND \"BusinessProfileId\" = {businessProfileId} AND NOT \"IsDeleted\" FOR UPDATE")
+            .SingleOrDefaultAsync(ct) ?? throw new InvalidOperationException("Business transfer not found.");
+        if (transfer.SourceAmount != snapshot.SourceAmount || transfer.SourceCurrencyCode != snapshot.SourceCurrencyCode)
+            throw new InvalidOperationException("The transfer principal changed. Refresh before continuing.");
+        return transfer;
     }
 
     private IQueryable<Transfer> BusinessTransferQuery(Guid businessProfileId) =>

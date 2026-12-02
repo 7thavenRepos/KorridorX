@@ -72,6 +72,18 @@ services:
       Blaaiz__ClientId: ${BLAAIZ_CLIENT_ID:-}
       Blaaiz__ClientSecret: ${BLAAIZ_CLIENT_SECRET:-}
       Blaaiz__WebhookSigningSecret: ${BLAAIZ_WEBHOOK_SIGNING_SECRET:-}
+      # SCL settings follow the accepted options; activation remains a separate cutover.
+      Signa__IsEnabled: ${SIGNA_ENABLED:-false}
+      Signa__AllowCustomerAssociation: ${SIGNA_ALLOW_CUSTOMER_ASSOCIATION:-false}
+      Signa__RequireProofOfAddress: ${SIGNA_REQUIRE_PROOF_OF_ADDRESS:-true}
+      Signa__ProviderBusinessId: ${SIGNA_PROVIDER_BUSINESS_ID:-}
+      Signa__ReconciliationEnabled: ${SIGNA_RECONCILIATION_ENABLED:-true}
+      Signa__ReconciliationIntervalSeconds: ${SIGNA_RECONCILIATION_INTERVAL_SECONDS:-60}
+      Signa__ReconciliationBatchSize: ${SIGNA_RECONCILIATION_BATCH_SIZE:-25}
+      Signa__ReconciliationMinimumAgeSeconds: ${SIGNA_RECONCILIATION_MINIMUM_AGE_SECONDS:-30}
+      BusinessOwnerSigna__IsEnabled: ${BUSINESS_OWNER_SIGNA_ENABLED:-false}
+      ComplianceDailyLimits__IsEnabled: ${COMPLIANCE_DAILY_LIMITS_ENABLED:-false}
+      ComplianceDailyLimits__MaxFxAgeSeconds: ${COMPLIANCE_DAILY_LIMITS_MAX_FX_AGE_SECONDS:-60}
       ComplianceScreening__IsEnabled: ${COMPLIANCE_SCREENING_ENABLED:-false}
       ComplianceScreening__RequireRecentClearScreeningForPayout: ${COMPLIANCE_SCREENING_REQUIRE_CLEAR_FOR_PAYOUT:-false}
       ComplianceScreening__RescreeningWorkerEnabled: ${COMPLIANCE_RESCREENING_WORKER_ENABLED:-false}

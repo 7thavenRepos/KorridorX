@@ -32,11 +32,23 @@ public sealed class WalletWithdrawalInitiationService(
     ITransactionPinService pins,
     IBusinessAccessService businessAccess,
     IComplianceLimitService complianceLimits,
+    IComplianceDailyLimitService dailyLimits,
     INotificationQueueService notifications,
     IAuditService audit,
     IOptions<WalletWithdrawalProcessingOptions> options,
     IHostEnvironment environment) : IWalletWithdrawalInitiationService
 {
+    // Existing callers retain the explicitly disabled implementation. Runtime
+    // composition supplies the real daily-capacity service through the primary constructor.
+    public WalletWithdrawalInitiationService(AppDbContext db, WalletFundingContextService contexts,
+        IWalletWithdrawalFeePreviewService previews, IFinancialReservationService reservations,
+        ITransactionPinService pins, IBusinessAccessService businessAccess,
+        IComplianceLimitService complianceLimits, INotificationQueueService notifications,
+        IAuditService audit, IOptions<WalletWithdrawalProcessingOptions> options,
+        IHostEnvironment environment) : this(db, contexts, previews, reservations, pins,
+            businessAccess, complianceLimits, DisabledDailyLimitService.Instance,
+            notifications, audit, options, environment) { }
+
     public async Task<WalletWithdrawalDetailsDto> InitiateAsync(Guid userId, Guid walletId, bool business,
         InitiateWalletWithdrawalRequestDto request, string? idempotencyKey, CancellationToken ct = default)
     {
@@ -81,6 +93,13 @@ public sealed class WalletWithdrawalInitiationService(
         };
         var quote = await previews.PreviewAsync(userId, walletId, business, feeRequest, ct);
         WalletWithdrawalInitiationPolicy.EnsureFreshQuote(quote, request.WithdrawalAmount, DateTime.UtcNow);
+        var budgetSubject = WalletWithdrawalDailyLimitPolicy.Subject(context);
+        var operationId = Guid.NewGuid();
+        var preparation = await dailyLimits.PrepareAsync(
+            new(budgetSubject.SubjectType, budgetSubject.SubjectId,
+                business ? budgetSubject.SubjectId : null),
+            ComplianceDailyLimitOperationType.FiatWithdrawal, operationId,
+            quote.WalletCurrency, WalletWithdrawalDailyLimitPolicy.Principal(quote), ct);
 
         // READ COMMITTED is intentional: a second request waiting on the
         // idempotency advisory lock must see the first request's committed
@@ -102,13 +121,17 @@ public sealed class WalletWithdrawalInitiationService(
                 return ToDto(previouslyCreated);
             }
 
+            // The shared subject/day gate precedes wallet locks on every money
+            // path. Its reservation rolls back with any later wallet/quote failure.
+            _ = await dailyLimits.ReserveAsync(preparation, userId, ct);
+
             // Recheck current wallet row while locked; the preview ran before
             // this serializable transaction and its balance may be stale.
             var lockedWallet = await db.FinancialAccounts.FromSqlInterpolated(
                 $"SELECT * FROM \"FinancialAccounts\" WHERE \"Id\" = {walletId} FOR UPDATE")
                 .SingleAsync(ct);
             await db.Entry(lockedWallet).ReloadAsync(ct);
-            if (lockedWallet.OwnerType != context.Wallet.OwnerType || lockedWallet.OwnerId != context.OwnerId ||
+            if (lockedWallet.IsDeleted || lockedWallet.OwnerType != context.Wallet.OwnerType || lockedWallet.OwnerId != context.OwnerId ||
                 lockedWallet.Status != FinancialAccountStatus.Active ||
                 lockedWallet.AssetCode != quote.WalletCurrency)
                 throw new InvalidOperationException("The wallet became ineligible before funds could be reserved.");
@@ -146,6 +169,7 @@ public sealed class WalletWithdrawalInitiationService(
 
             var row = new FiatWalletWithdrawal
             {
+                Id = operationId,
                 FinancialAccountId = walletId,
                 OwnerType = lockedWallet.OwnerType,
                 OwnerId = context.OwnerId,

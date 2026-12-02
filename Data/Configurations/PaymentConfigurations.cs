@@ -107,6 +107,14 @@ public class PayoutAttemptConfiguration : IEntityTypeConfiguration<PayoutAttempt
 {
     public void Configure(EntityTypeBuilder<PayoutAttempt> builder)
     {
+        builder.HasIndex(x => x.ComplianceDailyLimitReservationId);
+        builder.HasOne<KorridorX.Models.Compliance.ComplianceDailyLimitReservation>()
+            .WithMany().HasForeignKey(x => x.ComplianceDailyLimitReservationId)
+            .OnDelete(DeleteBehavior.Restrict);
+        builder.Property(x => x.ComplianceDailyLimitReservationId).Metadata.SetAfterSaveBehavior(
+            Microsoft.EntityFrameworkCore.Metadata.PropertySaveBehavior.Throw);
+        builder.ToTable("PayoutAttempts", t => t.HasCheckConstraint("CK_PayoutAttempts_DailyLimitReceipt",
+            "\"ComplianceDailyLimitReservationId\" IS NULL OR \"ComplianceDailyLimitReservationId\" <> '00000000-0000-0000-0000-000000000000'::uuid"));
         builder.HasIndex(x => x.PayoutId);
         builder.HasIndex(x => x.AttemptedAt);
 

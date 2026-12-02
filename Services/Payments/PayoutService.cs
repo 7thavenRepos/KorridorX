@@ -44,7 +44,19 @@ public class PayoutService : IPayoutService
     private readonly PaymentChannelService _channels;
     private readonly IProviderPayoutLiquidityService _liquidity;
     private readonly ILogger<PayoutService> _logger;
+    private readonly IComplianceDailyLimitService _dailyLimits;
     private string _dispatchStage = "idle";
+
+    public PayoutService(AppDbContext db, IReferenceGenerator referenceGenerator,
+        IPayoutStatusService payoutStatusService, IRemittanceProvider remittanceProvider,
+        IComplianceGateService complianceGateService, ITransferStatusService transferStatusService,
+        IBusinessFundingService businessFundingService, ITransferRiskService transferRiskService,
+        IComplianceScreeningService screeningService, IOutboundFundsRestrictionService outboundFundsRestrictions,
+        IProviderWalletResolver wallets, PaymentChannelService channels, IProviderPayoutLiquidityService liquidity,
+        ILogger<PayoutService>? logger = null)
+        : this(db, referenceGenerator, payoutStatusService, remittanceProvider, complianceGateService,
+            transferStatusService, businessFundingService, transferRiskService, screeningService,
+            outboundFundsRestrictions, wallets, channels, liquidity, DisabledDailyLimitService.Instance, logger) { }
 
     public PayoutService(
         AppDbContext db,
@@ -59,6 +71,7 @@ public class PayoutService : IPayoutService
         IOutboundFundsRestrictionService outboundFundsRestrictions,
         IProviderWalletResolver wallets, PaymentChannelService channels,
         IProviderPayoutLiquidityService liquidity,
+        IComplianceDailyLimitService dailyLimits,
         ILogger<PayoutService>? logger = null)
     {
         _db = db;
@@ -73,6 +86,7 @@ public class PayoutService : IPayoutService
         _outboundFundsRestrictions = outboundFundsRestrictions;
         _wallets = wallets; _channels = channels; _liquidity = liquidity;
         _logger = logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<PayoutService>.Instance;
+        _dailyLimits = dailyLimits ?? throw new ArgumentNullException(nameof(dailyLimits));
     }
 
     public async Task<PayoutDetailsDto> DispatchForTransferAsync(
@@ -111,7 +125,9 @@ public class PayoutService : IPayoutService
         }
 
         if (payout is not null && payout.Attempts.Count > 0 &&
-            !string.Equals(source, "AdminRetry", StringComparison.Ordinal))
+            !await HasUnusedRetryReceiptAsync(transfer.Id, ct) &&
+            !(!_dailyLimits.IsEnabled && payout.Attempts.All(x => x.ComplianceDailyLimitReservationId is null) &&
+                string.Equals(source, "AdminRetry", StringComparison.Ordinal)))
         {
             throw new InvalidOperationException(
                 "A payout attempt already exists. Verify its outcome before authorizing any recovery.");
@@ -307,8 +323,26 @@ public class PayoutService : IPayoutService
         // update synchronizes with the row lock in consumer cancellation.
         // Another dispatcher or a completed customer cancellation means STOP.
         _dispatchStage = "claim_dispatch";
+        var dispatchSubject = ComplianceDailyLimitTransferPolicy.Subject(transfer);
+        var dispatchPrincipal = transfer.SourceAmount;
+        var dispatchCurrency = transfer.SourceCurrencyCode;
         await using (var claim = await _db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct))
         {
+            var capacity = await _dailyLimits.EnsureReservedAsync(ComplianceDailyLimitOperationType.Transfer,
+                transfer.Id, dispatchSubject, dispatchCurrency, dispatchPrincipal, ct);
+            await _db.Database.ExecuteSqlInterpolatedAsync($"SELECT 1 FROM \"Transfers\" WHERE \"Id\" = {transfer.Id} FOR UPDATE", ct);
+            await _db.Database.ExecuteSqlInterpolatedAsync($"SELECT 1 FROM \"Payouts\" WHERE \"Id\" = {payout.Id} FOR UPDATE", ct);
+            await _db.Entry(transfer).ReloadAsync(ct);
+            await _db.Entry(payout).ReloadAsync(ct);
+            if (ComplianceDailyLimitTransferPolicy.Subject(transfer) != dispatchSubject ||
+                transfer.SourceAmount != dispatchPrincipal || transfer.SourceCurrencyCode != dispatchCurrency)
+                throw new InvalidOperationException("The accepted transfer changed before its dispatch claim. Operations must review it.");
+            if (payout.Status is PayoutStatus.Initiated or PayoutStatus.Processing or PayoutStatus.Successful)
+            {
+                await claim.CommitAsync(ct);
+                return ToDetailsDto(payout);
+            }
+            attempt.ComplianceDailyLimitReservationId = capacity?.ReservationId;
             var observedStatus = transfer.Status;
             var claimed = await _db.Transfers.Where(x =>
                     x.Id == transfer.Id && x.Status == observedStatus &&
@@ -345,6 +379,7 @@ public class PayoutService : IPayoutService
             await claim.CommitAsync(ct);
         }
 
+        RemittancePayoutResult? providerResult = null;
         try
         {
             await EnsureTransferOutboundRestrictionAsync(transfer, ct);
@@ -382,6 +417,10 @@ public class PayoutService : IPayoutService
                     RecipientPostalCode: destination.ConsumerBankAccount?.PostalCode ?? destination.BusinessBankAccount?.PostalCode,
                     BicCode: destination.ConsumerBankAccount?.SwiftBic ?? destination.BusinessBankAccount?.SwiftBic),
                 ct);
+            providerResult = result;
+            CanonicalPayoutOutcomePolicy.ValidateReturnedTransaction(payout, result);
+
+            await using var settlement = await _db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
 
             var payoutStatus = MapProviderPayoutStatus(result.ProviderStatus);
             _dispatchStage = "save_provider_result";
@@ -396,7 +435,7 @@ public class PayoutService : IPayoutService
                 businessTransfer = transfer.BusinessProfileId.HasValue
             });
 
-            _payoutStatusService.ApplyTransition(
+            await _payoutStatusService.ApplyTransitionAsync(
                 payout,
                 payoutStatus,
                 new PayoutStatusTransitionContext(
@@ -414,8 +453,9 @@ public class PayoutService : IPayoutService
                     RequestPayloadJson: sanitizedRequest,
                     ResponsePayloadJson: result.RawResponseJson,
                     MetadataJson: metadata,
-                    OccurredAt: result.ProviderCreatedAt),
-                attempt);
+                    OccurredAt: result.ProviderCreatedAt,
+                    IsAuthoritativeProviderOutcome: true),
+                attempt, ct);
 
             await UpsertProviderTransactionAsync(
                 payout,
@@ -428,30 +468,73 @@ public class PayoutService : IPayoutService
                 result.ProviderCreatedAt,
                 ct);
 
-            transfer.ProviderTransferId = result.ProviderTransactionId;
-            transfer.ProviderReference = result.ProviderReference;
-            transfer.LastUpdatedAt = DateTime.UtcNow;
+            if (string.Equals(payout.ProviderPayoutId, result.ProviderTransactionId, StringComparison.Ordinal))
+            {
+                transfer.ProviderTransferId = result.ProviderTransactionId;
+                transfer.ProviderReference = result.ProviderReference;
+                transfer.LastUpdatedAt = DateTime.UtcNow;
+            }
 
             await _db.SaveChangesAsync(ct);
+            await settlement.CommitAsync(ct);
             return ToDetailsDto(payout);
         }
-        catch (ProviderIntegrationException ex)
+        catch (Exception ex)
         {
-            _payoutStatusService.ApplyTransition(
-                payout,
-                PayoutStatus.Failed,
-                new PayoutStatusTransitionContext(
-                    Source: source,
-                    Reason: ex.Message,
-                    ChangedByUserId: changedByUserId,
-                    ProviderRequestId: ex.RequestLogId?.ToString(),
-                    RequestPayloadJson: sanitizedRequest,
-                    ResponsePayloadJson: ex.ProviderResponse),
-                attempt);
-
-            await _db.SaveChangesAsync(ct);
+            // A timeout, cancellation, malformed success or local save failure after the durable
+            // claim proves no non-execution. Keep the wallet and daily receipt held; never auto-resend.
+            try { await RecordUnknownOutcomeAsync(payout.Id, attempt.Id, ex as ProviderIntegrationException,
+                providerResult, changedByUserId, CancellationToken.None); }
+            catch { _logger.LogWarning("An unconfirmed payout outcome remains protected by its durable submission claim. PayoutId={PayoutId}.", payout.Id); }
             throw;
         }
+    }
+
+    private async Task RecordUnknownOutcomeAsync(Guid payoutId, Guid attemptId, ProviderIntegrationException? error,
+        RemittancePayoutResult? observedResult, Guid? actorId, CancellationToken ct)
+    {
+        _db.ChangeTracker.Clear();
+        await using var transaction = await _db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+        var payout = await _db.Payouts.Include(x => x.Transfer).Include(x => x.Attempts)
+            .SingleAsync(x => x.Id == payoutId, ct);
+        if (payout.TransferId is { } transferId)
+            await _db.Database.ExecuteSqlInterpolatedAsync($"SELECT 1 FROM \"Transfers\" WHERE \"Id\" = {transferId} FOR UPDATE", ct);
+        await _db.Database.ExecuteSqlInterpolatedAsync($"SELECT 1 FROM \"Payouts\" WHERE \"Id\" = {payoutId} FOR UPDATE", ct);
+        await _db.Entry(payout).ReloadAsync(ct);
+        var attempt = payout.Attempts.Single(x => x.Id == attemptId);
+        await _db.Entry(attempt).ReloadAsync(ct);
+        // A concurrent authoritative webhook may already have settled this exact attempt.
+        if (attempt.Status != ProviderRequestStatus.Pending)
+        {
+            await transaction.CommitAsync(ct);
+            return;
+        }
+        attempt.ErrorMessage = "The provider submission outcome is unconfirmed. Reconciliation is required before retry or release.";
+        attempt.ProviderRequestId = error?.RequestLogId?.ToString() ?? attempt.ProviderRequestId;
+        if (observedResult is not null && !string.IsNullOrWhiteSpace(observedResult.ProviderTransactionId))
+        {
+            attempt.ProviderResponseId = observedResult.ProviderTransactionId;
+            var latest = payout.Attempts.OrderByDescending(x => x.AttemptedAt).ThenByDescending(x => x.Id).First();
+            if (latest.Id == attempt.Id && string.IsNullOrWhiteSpace(payout.ProviderPayoutId))
+            {
+                payout.ProviderPayoutId = observedResult.ProviderTransactionId;
+                payout.ProviderReference = observedResult.ProviderReference;
+            }
+            await UpsertProviderTransactionAsync(payout, observedResult.ProviderTransactionId,
+                observedResult.ProviderReference, observedResult.ProviderStatus, observedResult.CurrencyCode,
+                observedResult.Amount, observedResult.RawResponseJson, observedResult.ProviderCreatedAt, ct);
+        }
+        if (payout.Transfer is not null)
+        {
+            await _db.Entry(payout.Transfer).ReloadAsync(ct);
+            if (!payout.Transfer.IsOperationalHold)
+            {
+                payout.Transfer.IsOperationalHold = true;
+                payout.Transfer.OperationalHoldReason = CanonicalPayoutOutcomePolicy.UnknownHoldReason;
+            }
+        }
+        await _db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
     }
 
     public async Task<PayoutDetailsDto> RetryFailedAsync(
@@ -459,66 +542,98 @@ public class PayoutService : IPayoutService
         Guid changedByUserId,
         CancellationToken ct = default)
     {
-        var payout = await _db.Payouts
+        var initial = await _db.Payouts.AsNoTracking()
             .Include(x => x.Transfer)
             .Include(x => x.Attempts)
             .FirstOrDefaultAsync(x => x.Id == payoutId && !x.IsDeleted, ct);
 
-        if (payout is null)
+        if (initial is null)
         {
             throw new InvalidOperationException("Payout not found.");
         }
 
-        if (payout.Status != PayoutStatus.Failed)
+        if (initial.Status != PayoutStatus.Failed)
         {
             throw new InvalidOperationException("Only a failed payout can be retried.");
         }
 
-        var transfer = payout.Transfer
+        var initialTransfer = initial.Transfer
             ?? throw new InvalidOperationException("Remittance payout is missing its transfer.");
 
-        if (transfer.Status != TransferStatus.RefundPending)
+        var initialAttempt = initial.Attempts.OrderByDescending(x => x.AttemptedAt).ThenByDescending(x => x.Id).FirstOrDefault();
+        var previousReceipt = initialAttempt?.ComplianceDailyLimitReservationId;
+        ComplianceDailyLimitPreparation? preparation = null;
+        if (previousReceipt is { } releasedId)
         {
-            throw new InvalidOperationException(
-                $"Payout retry requires the transfer to be in RefundPending, but it is '{transfer.Status}'.");
+            if (string.IsNullOrWhiteSpace(initialAttempt?.ProviderResponseId))
+                throw new InvalidOperationException("The prior payout has no confirmed provider transaction. Operations must reconcile it before retry.");
+            preparation = await _dailyLimits.PrepareRetryAsync(ComplianceDailyLimitTransferPolicy.Subject(initialTransfer),
+                ComplianceDailyLimitOperationType.Transfer, initialTransfer.Id, releasedId,
+                initialTransfer.SourceCurrencyCode, initialTransfer.SourceAmount, ct);
+            if (preparation is null)
+                throw new InvalidOperationException("A budgeted payout retry requires an active reviewed daily-capacity policy.");
         }
+        else if (_dailyLimits.IsEnabled)
+            throw new InvalidOperationException("The prior payout has no reviewed daily-capacity receipt. Operations must review it before retry.");
 
-        if (transfer.IsOperationalHold)
+        await using (var transaction = await _db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct))
         {
-            throw new InvalidOperationException(
-                $"Payout retry is blocked by an operational hold: {transfer.OperationalHoldReason ?? "support review required"}.");
+            var capacity = await _dailyLimits.ReserveAsync(preparation, changedByUserId, ct);
+            await _db.Database.ExecuteSqlInterpolatedAsync($"SELECT 1 FROM \"Transfers\" WHERE \"Id\" = {initialTransfer.Id} FOR UPDATE", ct);
+            await _db.Database.ExecuteSqlInterpolatedAsync($"SELECT 1 FROM \"Payouts\" WHERE \"Id\" = {payoutId} FOR UPDATE", ct);
+            var payout = await _db.Payouts.Include(x => x.Transfer).Include(x => x.Attempts)
+                .SingleAsync(x => x.Id == payoutId && !x.IsDeleted, ct);
+            var transfer = payout.Transfer ?? throw new InvalidOperationException("Remittance payout is missing its transfer.");
+            var currentAttempt = payout.Attempts.OrderByDescending(x => x.AttemptedAt).ThenByDescending(x => x.Id).FirstOrDefault();
+            if (payout.Status != PayoutStatus.Failed || transfer.Id != initialTransfer.Id || currentAttempt?.Id != initialAttempt?.Id)
+                throw new InvalidOperationException("The payout changed while its retry was being prepared. Refresh its status.");
+            ComplianceDailyLimitTransferPolicy.ValidatePreparation(preparation, transfer);
+
+            if (transfer.Status != TransferStatus.RefundPending)
+            {
+                throw new InvalidOperationException(
+                    $"Payout retry requires the transfer to be in RefundPending, but it is '{transfer.Status}'.");
+            }
+
+            if (transfer.IsOperationalHold)
+            {
+                throw new InvalidOperationException(
+                    $"Payout retry is blocked by an operational hold: {transfer.OperationalHoldReason ?? "support review required"}.");
+            }
+
+            await _businessFundingService.ReactivateTransferReservationAsync(
+                transfer,
+                changedByUserId,
+                "AdminRetry",
+                ct);
+
+            _transferStatusService.ApplyTransition(
+                transfer,
+                TransferStatus.Processing,
+                new TransferStatusTransitionContext(
+                    Source: "Admin",
+                    Reason: "An operations user approved a retry of the failed recipient payout.",
+                    ChangedByUserId: changedByUserId,
+                    EventType: "PAYOUT_RETRY_APPROVED",
+                    Title: "Payout retry started",
+                    Description: "The failed recipient payout is being retried."));
+
+            payout.ProviderPayoutId = null;
+            payout.ProviderReference = null;
+            payout.FailureReason = null;
+            payout.FailedAt = null;
+            if (capacity is not null) payout.Status = PayoutStatus.Pending;
+            payout.LastUpdatedAt = DateTime.UtcNow;
+            payout.LastUpdatedByUserId = changedByUserId;
+            transfer.ProviderTransferId = null;
+            transfer.ProviderReference = null;
+
+            await _db.SaveChangesAsync(ct);
+            await transaction.CommitAsync(ct);
         }
-
-        await _businessFundingService.ReactivateTransferReservationAsync(
-            transfer,
-            changedByUserId,
-            "AdminRetry",
-            ct);
-
-        _transferStatusService.ApplyTransition(
-            transfer,
-            TransferStatus.Processing,
-            new TransferStatusTransitionContext(
-                Source: "Admin",
-                Reason: "An operations user approved a retry of the failed recipient payout.",
-                ChangedByUserId: changedByUserId,
-                EventType: "PAYOUT_RETRY_APPROVED",
-                Title: "Payout retry started",
-                Description: "The failed recipient payout is being retried."));
-
-        payout.ProviderPayoutId = null;
-        payout.ProviderReference = null;
-        payout.FailureReason = null;
-        payout.FailedAt = null;
-        payout.LastUpdatedAt = DateTime.UtcNow;
-        payout.LastUpdatedByUserId = changedByUserId;
-        transfer.ProviderTransferId = null;
-        transfer.ProviderReference = null;
-
-        await _db.SaveChangesAsync(ct);
 
         return await DispatchForTransferAsync(
-            payout.TransferId ?? throw new InvalidOperationException("Remittance payout is missing its transfer."),
+            initialTransfer.Id,
             "AdminRetry",
             changedByUserId,
             ct);
@@ -529,7 +644,7 @@ public class PayoutService : IPayoutService
         batchSize = Math.Clamp(batchSize, 1, 500);
 
         var transfers = await PayoutDispatchQueue.Unsubmitted(
-                _db.Transfers.AsNoTracking(), _db.Payouts, _db.PayoutAttempts)
+                _db.Transfers.AsNoTracking(), _db.Payouts.IgnoreQueryFilters(), _db.PayoutAttempts.IgnoreQueryFilters(), _db.ComplianceDailyLimitReservations.IgnoreQueryFilters())
             .Where(x => !x.IsComplianceHold && !x.IsOperationalHold)
             .OrderBy(x => x.PaymentReceivedAt ?? x.CreatedAt)
             .ThenBy(x => x.Id)
@@ -598,6 +713,13 @@ public class PayoutService : IPayoutService
 
         return dispatched;
     }
+
+    private Task<bool> HasUnusedRetryReceiptAsync(Guid transferId, CancellationToken ct) =>
+        _db.ComplianceDailyLimitReservations.IgnoreQueryFilters().AsNoTracking().AnyAsync(receipt =>
+            !receipt.IsDeleted && receipt.OperationType == ComplianceDailyLimitOperationType.Transfer && receipt.OperationId == transferId &&
+            receipt.Status == ComplianceDailyLimitReservationStatus.Reserved &&
+            !_db.PayoutAttempts.IgnoreQueryFilters().Any(attempt => attempt.Payout.TransferId == transferId && attempt.Status == ProviderRequestStatus.Pending) &&
+            !_db.PayoutAttempts.IgnoreQueryFilters().Any(attempt => attempt.ComplianceDailyLimitReservationId == receipt.Id), ct);
 
     public async Task<PayoutDetailsDto> GetPayoutByIdAsync(
         Guid userId,

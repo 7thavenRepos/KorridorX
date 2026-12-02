@@ -16,10 +16,12 @@ namespace KorridorX.Controllers;
 public class KycController : ControllerBase
 {
     private readonly IKycService _kycService;
+    private readonly ISignaKycService _signaKycService;
 
-    public KycController(IKycService kycService)
+    public KycController(IKycService kycService, ISignaKycService signaKycService)
     {
         _kycService = kycService;
+        _signaKycService = signaKycService;
     }
 
     [HttpPut("primary-owner/profile")]
@@ -106,6 +108,43 @@ public class KycController : ControllerBase
             ct);
 
         return Ok(ApiResponses.Ok(result, "KYC application submitted for review successfully."));
+    }
+
+    [HttpPost("applications/{applicationId:guid}/signa/start")]
+    public async Task<IActionResult> StartOrResumeSigna([FromRoute] Guid applicationId, CancellationToken ct)
+    {
+        var result = await _signaKycService.StartOrResumeAsync(GetUserId(), applicationId, ct);
+        return Ok(ApiResponses.Ok(result, "Identity verification status retrieved."));
+    }
+
+    [HttpGet("applications/{applicationId:guid}/signa")]
+    public async Task<IActionResult> GetSignaStatus([FromRoute] Guid applicationId, CancellationToken ct)
+    {
+        var result = await _signaKycService.GetStatusAsync(GetUserId(), applicationId, ct);
+        return Ok(ApiResponses.Ok(result, "Identity verification status retrieved."));
+    }
+
+    [HttpPost("applications/{applicationId:guid}/signa/refresh")]
+    public async Task<IActionResult> RefreshSignaStatus([FromRoute] Guid applicationId, CancellationToken ct)
+    {
+        var result = await _signaKycService.RefreshAsync(GetUserId(), applicationId, ct);
+        return Ok(ApiResponses.Ok(result, "Identity verification status refreshed."));
+    }
+
+    [HttpPost("applications/{applicationId:guid}/signa/launch")]
+    public async Task<IActionResult> LaunchSigna([FromRoute] Guid applicationId, CancellationToken ct)
+    {
+        var result = await _signaKycService.LaunchAsync(GetUserId(), applicationId, ct);
+        Response.Headers["Cache-Control"] = "no-store";
+        Response.Headers["Pragma"] = "no-cache";
+        return Ok(ApiResponses.Ok(result, "Verification page prepared."));
+    }
+
+    [HttpPost("applications/{applicationId:guid}/signa/cancel")]
+    public async Task<IActionResult> CancelSigna([FromRoute] Guid applicationId, CancellationToken ct)
+    {
+        var result = await _signaKycService.CancelAsync(GetUserId(), applicationId, ct);
+        return Ok(ApiResponses.Ok(result, "Identity verification cancellation status retrieved."));
     }
 
     private Guid GetUserId()

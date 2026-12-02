@@ -32,6 +32,17 @@ public class TransferService : ITransferService
     private readonly ITransactionPinService _transactionPinService;
     private readonly IConsumerTransferFundingService _consumerFunding;
     private readonly PaymentChannelService? _paymentChannels;
+    private readonly IComplianceDailyLimitService _dailyLimits;
+
+    public TransferService(AppDbContext db, IReferenceGenerator referenceGenerator,
+        ITransferStatusService transferStatusService, IComplianceLimitService complianceLimitService,
+        ITransferRiskService transferRiskService, IComplianceScreeningService screeningService,
+        ITransactionMonitoringService transactionMonitoringService, IOutboundFundsRestrictionService outboundFundsRestrictions,
+        ITransactionPinService transactionPinService, IConsumerTransferFundingService consumerFunding,
+        PaymentChannelService? paymentChannels = null)
+        : this(db, referenceGenerator, transferStatusService, complianceLimitService, transferRiskService,
+            screeningService, transactionMonitoringService, outboundFundsRestrictions, transactionPinService,
+            consumerFunding, DisabledDailyLimitService.Instance, paymentChannels) { }
 
     public TransferService(
         AppDbContext db,
@@ -44,6 +55,7 @@ public class TransferService : ITransferService
         IOutboundFundsRestrictionService outboundFundsRestrictions,
         ITransactionPinService transactionPinService,
         IConsumerTransferFundingService consumerFunding,
+        IComplianceDailyLimitService dailyLimits,
         PaymentChannelService? paymentChannels = null)
     {
         _db = db;
@@ -57,6 +69,7 @@ public class TransferService : ITransferService
         _transactionPinService = transactionPinService;
         _consumerFunding = consumerFunding;
         _paymentChannels = paymentChannels;
+        _dailyLimits = dailyLimits ?? throw new ArgumentNullException(nameof(dailyLimits));
     }
 
     public async Task<TransferDetailsDto> CreateTransferAsync(
@@ -68,6 +81,21 @@ public class TransferService : ITransferService
         {
             throw new InvalidOperationException("Select either a recipient bank account or mobile wallet, not both.");
         }
+
+        // Fresh FX preparation can save its own observation. Do it before the acceptance transaction
+        // and before tracking any financial mutation, then revalidate the owned quote under acceptance.
+        var initialProfile = await _db.CustomerProfiles.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.UserId == userId && !x.IsDeleted, ct)
+            ?? throw new InvalidOperationException("Customer profile not found.");
+        var initialQuote = await _db.TransferQuotes.AsNoTracking().SingleOrDefaultAsync(x =>
+            x.Id == request.TransferQuoteId && x.CustomerProfileId == initialProfile.Id && !x.IsDeleted, ct)
+            ?? throw new InvalidOperationException("Transfer quote not found.");
+        if (initialQuote.IsUsed || initialQuote.IsExpired || initialQuote.TransferType != TransferType.ConsumerToConsumer)
+            throw new InvalidOperationException("The transfer quote is used, expired or unavailable for this transfer.");
+        var operationId = Guid.NewGuid();
+        var preparation = await _dailyLimits.PrepareAsync(
+            new(ComplianceDailyLimitSubjectType.CustomerProfile, initialProfile.Id, null),
+            ComplianceDailyLimitOperationType.Transfer, operationId, initialQuote.SourceCurrencyCode, initialQuote.SourceAmount, ct);
 
         await using var tx = await _db.Database.BeginTransactionAsync(ct);
 
@@ -268,6 +296,7 @@ public class TransferService : ITransferService
 
         var transfer = new Transfer
         {
+            Id = operationId,
             Reference = reference,
 
             CustomerProfileId = customerProfile.Id,
@@ -307,9 +336,10 @@ public class TransferService : ITransferService
         quote.LastUpdatedAt = DateTime.UtcNow;
         quote.LastUpdatedByUserId = userId;
 
-        await _complianceLimitService.EnsureWithinLimitsAsync(transfer, ct);
-
+        ComplianceDailyLimitTransferPolicy.ValidatePreparation(preparation, transfer);
         _db.Transfers.Add(transfer);
+        await _dailyLimits.ReserveAsync(preparation, userId, ct);
+        await _complianceLimitService.EnsureWithinLimitsAsync(transfer, ct);
 
         _transferStatusService.ApplyTransition(
             transfer,
@@ -460,11 +490,18 @@ public class TransferService : ITransferService
         if (reason.Length > 1000)
             throw new InvalidOperationException("Cancellation reason cannot exceed 1000 characters.");
 
+        var initial = await _db.Transfers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == transferId &&
+            x.CustomerProfileId != null && x.CustomerProfile != null && x.CustomerProfile.UserId == userId &&
+            !x.IsDeleted && !x.CustomerProfile.IsDeleted, ct)
+            ?? throw new InvalidOperationException("Transfer not found.");
+
         // Serialize customer cancellation against the payout's durable dispatch
         // claim. No external payout may start once this state change commits.
         await using var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
         try
         {
+            var capacity = await _dailyLimits.FindReservationAsync(ComplianceDailyLimitOperationType.Transfer,
+                initial.Id, ComplianceDailyLimitTransferPolicy.Subject(initial), initial.SourceCurrencyCode, initial.SourceAmount, ct);
             var transfer = await _db.Transfers.FromSqlInterpolated(
                     $"SELECT * FROM \"Transfers\" WHERE \"Id\" = {transferId} FOR UPDATE")
                 .SingleOrDefaultAsync(ct);
@@ -472,6 +509,10 @@ public class TransferService : ITransferService
                 !await _db.CustomerProfiles.AsNoTracking().AnyAsync(x =>
                     x.Id == profileId && x.UserId == userId && !x.IsDeleted, ct))
                 throw new InvalidOperationException("Transfer not found.");
+            if (transfer.CustomerProfileId != initial.CustomerProfileId || transfer.BusinessProfileId != initial.BusinessProfileId ||
+                transfer.BusinessCustomerId != initial.BusinessCustomerId || transfer.SourceAmount != initial.SourceAmount ||
+                transfer.SourceCurrencyCode != initial.SourceCurrencyCode)
+                throw new InvalidOperationException("The transfer changed while cancellation was being prepared. Refresh its status.");
 
             if (transfer.Status == TransferStatus.Cancelled)
             {
@@ -490,6 +531,11 @@ public class TransferService : ITransferService
             // Release only this consumer transfer's existing reservation. A
             // collection arriving after cancellation is credited to the wallet
             // by the existing collection-credit path, never silently discarded.
+            if (capacity?.Status == ComplianceDailyLimitReservationStatus.Consumed)
+                throw new InvalidOperationException("This transfer has executed compliance exposure and requires review before cancellation.");
+            if (capacity is not null)
+                await _dailyLimits.ReleaseAsync(capacity.ReservationId, reason, userId, ct);
+
             await _consumerFunding.ReleaseActiveTransferReservationAsync(
                 transfer, reason, userId, "CustomerCancellation", ct);
 

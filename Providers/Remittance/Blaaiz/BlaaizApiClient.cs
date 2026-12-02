@@ -399,24 +399,21 @@ public class BlaaizApiClient : IBlaaizApiClient
         Guid customerProfileId,
         CancellationToken ct = default)
     {
+        // Individual bootstrap may use verified Signa applicant facts. They belong on the
+        // provider wire, never in ordinary request logs or provider-error diagnostics.
         var auditBody = JsonSerializer.Serialize(new
         {
-            request.Type,
-            request.FirstName,
-            request.LastName,
-            request.Email,
-            request.Country,
-            request.IdType,
-            id_number = MaskSensitive(request.IdNumber ?? ""),
-            request.Phone,
-            request.DateOfBirth,
-            request.Street,
-            request.City,
-            request.State,
-            request.ZipCode,
-            request.IdExpiryDate,
-            request.IdIssueDate,
-            customerProfileId
+            customerProfileId,
+            type = request.Type == "individual" ? "individual" : "other",
+            country = request.Country is { Length: 2 } && request.Country.All(char.IsAsciiLetter)
+                ? request.Country.ToUpperInvariant() : null,
+            id_type = request.IdType is "passport" or "drivers_license" or "resident_permit" ? request.IdType : null,
+            has_identity_number = !string.IsNullOrWhiteSpace(request.IdNumber),
+            has_name = !string.IsNullOrWhiteSpace(request.FirstName) || !string.IsNullOrWhiteSpace(request.LastName),
+            has_contact = !string.IsNullOrWhiteSpace(request.Email) || !string.IsNullOrWhiteSpace(request.Phone),
+            has_birth_date = !string.IsNullOrWhiteSpace(request.DateOfBirth),
+            has_address = !string.IsNullOrWhiteSpace(request.Street) || !string.IsNullOrWhiteSpace(request.City),
+            has_document_dates = !string.IsNullOrWhiteSpace(request.IdIssueDate) || !string.IsNullOrWhiteSpace(request.IdExpiryDate)
         });
 
         return SendAsync<BlaaizCreateCustomerRequest, BlaaizCustomerEnvelope>(
@@ -427,8 +424,9 @@ public class BlaaizApiClient : IBlaaizApiClient
             null,
             null,
             null,
-            RedactCustomerResponse,
-            ct);
+            RedactIndividualCustomerResponse,
+            ct,
+            suppressIndividualCustomerDetails: true);
     }
 
     public Task<BlaaizApiResult<BlaaizCustomerEnvelope>> GetCustomerAsync(
@@ -994,7 +992,8 @@ public class BlaaizApiClient : IBlaaizApiClient
         IReadOnlyDictionary<string, string>? additionalHeaders = null,
         bool useInteracRegistrationReadToken = false,
         bool useFeeReadToken = false,
-        string? sensitiveValue = null)
+        string? sensitiveValue = null,
+        bool suppressIndividualCustomerDetails = false)
     {
         if (useInteracRegistrationReadToken && method != HttpMethod.Get)
             throw new InvalidOperationException("The Interac registration read token can be used only for GET requests.");
@@ -1063,7 +1062,9 @@ public class BlaaizApiClient : IBlaaizApiClient
                 var providerError = BlaaizErrorDetails.Read(
                     rawResponse, $"Blaaiz request failed with HTTP {(int)response.StatusCode}.",
                     BlaaizErrorDetails.ResponseReference(response));
-                var message = BlaaizErrorDetails.Safe(providerError.Format(), sensitiveValue);
+                var message = suppressIndividualCustomerDetails
+                    ? "Blaaiz could not create the individual customer. Review the request using its correlation reference."
+                    : BlaaizErrorDetails.Safe(providerError.Format(), sensitiveValue);
                 if (useInteracRegistrationReadToken && response.StatusCode == System.Net.HttpStatusCode.Forbidden)
                     message = "Blaaiz denied Interac registration reads. Confirm interac-auto-deposit-email:read and API/IP access are authorized for the current provider connection.";
 
@@ -1082,13 +1083,13 @@ public class BlaaizApiClient : IBlaaizApiClient
                     requestLogId,
                     // A sensitive identifier must never come back through the
                     // validation-error payload or exception metadata.
-                    validationErrors: sensitiveValue is null
+                    validationErrors: sensitiveValue is null && !suppressIndividualCustomerDetails
                         ? BlaaizValidationErrors.Read(endpoint, (int)response.StatusCode, rawResponse)
                         : null,
                     // Provider-supplied diagnostic metadata may echo a submitted
                     // identifier. Omit it entirely on the sensitive PUT path.
-                    providerErrorCode: sensitiveValue is null ? providerError.Code : null,
-                    providerRequestReference: sensitiveValue is null ? providerError.ProviderRequestReference : null);
+                    providerErrorCode: sensitiveValue is null && !suppressIndividualCustomerDetails ? providerError.Code : null,
+                    providerRequestReference: sensitiveValue is null && !suppressIndividualCustomerDetails ? providerError.ProviderRequestReference : null);
             }
 
             TResponse? parsed;
@@ -1098,13 +1099,15 @@ public class BlaaizApiClient : IBlaaizApiClient
             }
             catch (JsonException ex)
             {
-                var message = $"Blaaiz returned an incompatible JSON response at {ex.Path ?? "$"}.";
+                var message = suppressIndividualCustomerDetails
+                    ? "Blaaiz returned an incompatible individual-customer response."
+                    : $"Blaaiz returned an incompatible JSON response at {ex.Path ?? "$"}.";
 
                 await _auditService.FailAsync(
                     requestLogId,
                     (int)response.StatusCode,
                     auditResponse,
-                    $"{message} {ex.Message}",
+                    suppressIndividualCustomerDetails ? message : $"{message} {ex.Message}",
                     stopwatch.ElapsedMilliseconds,
                     ct);
 
@@ -1113,7 +1116,7 @@ public class BlaaizApiClient : IBlaaizApiClient
                     (int)response.StatusCode,
                     auditResponse,
                     requestLogId,
-                    ex);
+                    suppressIndividualCustomerDetails ? null : ex);
             }
             if (parsed is null)
             {
@@ -1148,14 +1151,16 @@ public class BlaaizApiClient : IBlaaizApiClient
             // Authentication has its own audit record. Also link that failure
             // to this transfer's intended operation, without copying OAuth bodies.
             stopwatch.Stop();
-            var message = BlaaizErrorDetails.Safe(ex.Message, sensitiveValue);
+            var message = suppressIndividualCustomerDetails
+                ? "Blaaiz could not authorize individual-customer creation."
+                : BlaaizErrorDetails.Safe(ex.Message, sensitiveValue);
             await _auditService.FailAsync(requestLogId, ex.ProviderStatusCode, null,
                 message, stopwatch.ElapsedMilliseconds, CancellationToken.None);
             throw new ProviderIntegrationException(message, ex.ProviderStatusCode, null,
-                requestLogId, ex,
-                sensitiveValue is null ? ex.ValidationErrors : null,
-                sensitiveValue is null ? ex.ProviderErrorCode : null,
-                sensitiveValue is null ? ex.ProviderRequestReference : null);
+                requestLogId, suppressIndividualCustomerDetails ? null : ex,
+                sensitiveValue is null && !suppressIndividualCustomerDetails ? ex.ValidationErrors : null,
+                sensitiveValue is null && !suppressIndividualCustomerDetails ? ex.ProviderErrorCode : null,
+                sensitiveValue is null && !suppressIndividualCustomerDetails ? ex.ProviderRequestReference : null);
         }
         catch (ProviderIntegrationException)
         {
@@ -1169,15 +1174,38 @@ public class BlaaizApiClient : IBlaaizApiClient
                 requestLogId,
                 null,
                 null,
-                BlaaizErrorDetails.Safe(ex.Message, sensitiveValue),
+                suppressIndividualCustomerDetails ? "Individual-customer creation did not return a confirmed result."
+                    : BlaaizErrorDetails.Safe(ex.Message, sensitiveValue),
                 stopwatch.ElapsedMilliseconds,
                 CancellationToken.None);
 
             throw new ProviderIntegrationException(
                 "Unable to communicate with Blaaiz.",
                 requestLogId: requestLogId,
-                innerException: ex);
+                innerException: suppressIndividualCustomerDetails ? null : ex);
         }
+    }
+
+    private static string RedactIndividualCustomerResponse(string rawResponse)
+    {
+        string? id = null, type = null, status = null;
+        try
+        {
+            using var document = JsonDocument.Parse(rawResponse);
+            var root = document.RootElement;
+            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object)
+            {
+                if (data.TryGetProperty("id", out var idValue) && idValue.ValueKind == JsonValueKind.String &&
+                    Guid.TryParse(idValue.GetString(), out var parsedId) && parsedId != Guid.Empty)
+                    id = parsedId.ToString("D");
+                if (data.TryGetProperty("type", out var typeValue) && typeValue.ValueKind == JsonValueKind.String &&
+                    typeValue.GetString() == "individual") type = "individual";
+                if (data.TryGetProperty("verification_status", out var statusValue) && statusValue.ValueKind == JsonValueKind.String &&
+                    (statusValue.GetString() is "PENDING" or "PROCESSING" or "VERIFIED" or "REJECTED")) status = statusValue.GetString();
+            }
+        }
+        catch (JsonException) { /* Malformed bodies are omitted too, never retained as diagnostics. */ }
+        return JsonSerializer.Serialize(new { data = new { id, type, verification_status = status }, details_omitted = true });
     }
 
     private static string RedactCustomerResponse(string rawResponse) =>

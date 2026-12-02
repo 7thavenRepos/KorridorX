@@ -1,3 +1,5 @@
+using KorridorX.Configuration;
+using Microsoft.Extensions.Options;
 using KorridorX.Data;
 using KorridorX.Dtos.Audit;
 using KorridorX.Dtos.Compliance;
@@ -39,11 +41,17 @@ public sealed class ComplianceLimitService : IComplianceLimitService
 
     private readonly AppDbContext _db;
     private readonly IAuditService _audit;
+    private readonly ComplianceDailyLimitOptions _dailyOptions;
 
     public ComplianceLimitService(AppDbContext db, IAuditService audit)
+        : this(db, audit, Options.Create(new ComplianceDailyLimitOptions())) { }
+
+    public ComplianceLimitService(AppDbContext db, IAuditService audit,
+        IOptions<ComplianceDailyLimitOptions> dailyOptions)
     {
         _db = db;
         _audit = audit;
+        _dailyOptions = dailyOptions.Value;
     }
 
     public async Task<ComplianceLimitDecision> EvaluateAsync(
@@ -157,7 +165,7 @@ public sealed class ComplianceLimitService : IComplianceLimitService
             transfer.TotalPayableAmount,
             dailyUsed,
             monthlyUsed,
-            limit);
+            limit, enforceLegacyDaily: !_dailyOptions.IsEnabled);
     }
 
     public async Task EnsureWithinLimitsAsync(

@@ -31,6 +31,14 @@ public class CollectionService : ICollectionService
     private readonly IProviderWalletResolver _wallets;
     private readonly IConsumerTransferFundingService _consumerFunding;
     private readonly PaymentChannelService _channels;
+    private readonly IComplianceDailyLimitService _dailyLimits;
+
+    public CollectionService(AppDbContext db, IReferenceGenerator referenceGenerator,
+        ICollectionPaymentMethodPolicy paymentMethodPolicy, ICollectionStatusService collectionStatusService,
+        IRemittanceProvider remittanceProvider, IComplianceGateService complianceGateService,
+        IProviderWalletResolver wallets, IConsumerTransferFundingService consumerFunding, PaymentChannelService channels)
+        : this(db, referenceGenerator, paymentMethodPolicy, collectionStatusService, remittanceProvider,
+            complianceGateService, wallets, consumerFunding, channels, DisabledDailyLimitService.Instance) { }
 
     public CollectionService(
         AppDbContext db,
@@ -40,7 +48,8 @@ public class CollectionService : ICollectionService
         IRemittanceProvider remittanceProvider,
         IComplianceGateService complianceGateService,
         IProviderWalletResolver wallets,
-        IConsumerTransferFundingService consumerFunding, PaymentChannelService channels)
+        IConsumerTransferFundingService consumerFunding, PaymentChannelService channels,
+        IComplianceDailyLimitService dailyLimits)
     {
         _db = db;
         _referenceGenerator = referenceGenerator;
@@ -51,6 +60,7 @@ public class CollectionService : ICollectionService
         _wallets = wallets;
         _consumerFunding = consumerFunding;
         _channels = channels;
+        _dailyLimits = dailyLimits ?? throw new ArgumentNullException(nameof(dailyLimits));
     }
 
     public async Task<IReadOnlyList<CollectionPaymentMethodDto>> GetAvailablePaymentMethodsAsync(
@@ -79,6 +89,7 @@ public class CollectionService : ICollectionService
         await using var tx = await _db.Database.BeginTransactionAsync(ct);
 
         var transfer = await GetOwnedTransferAsync(userId, transferId, true, ct);
+        await EnsureAcceptedCapacityAsync(transfer, ct);
 
         var existingCollection = await _db.Collections
             .Include(x => x.Transfer)
@@ -241,6 +252,8 @@ public class CollectionService : ICollectionService
         var profile = transfer.CustomerProfile
             ?? throw new InvalidOperationException("Individual customer profile not found for this collection.");
 
+        await EnsureAcceptedCapacityAsync(transfer, ct);
+
         await _channels.ValidateInitiationAsync("Collection", collection.Id, ct);
         var complianceGate = await _complianceGateService.EnsureCanInitiateMoneyMovementAsync(
             profile.Id,
@@ -402,6 +415,8 @@ public class CollectionService : ICollectionService
                 ct)
             ?? throw new InvalidOperationException("Business transfer not found.");
 
+        await EnsureAcceptedCapacityAsync(transfer, ct);
+
         if (transfer.BusinessFundingSource != BusinessFundingSource.ExternalCollection)
         {
             throw new InvalidOperationException(
@@ -551,6 +566,8 @@ public class CollectionService : ICollectionService
 
         var business = transfer.BusinessProfile
             ?? throw new InvalidOperationException("Business profile is missing from the transfer.");
+
+        await EnsureAcceptedCapacityAsync(transfer, ct);
 
         await _channels.ValidateInitiationAsync("Collection", collection.Id, ct);
         var compliance = await _complianceGateService.EnsureBusinessCanInitiateMoneyMovementAsync(
@@ -802,6 +819,16 @@ public class CollectionService : ICollectionService
                 LastUpdatedAt = x.LastUpdatedAt
             })
             .PaginateAsync(page, pageSize, ct);
+    }
+
+    private async Task EnsureAcceptedCapacityAsync(Transfer transfer, CancellationToken ct)
+    {
+        // These are outgoing funding instructions only. Incoming collection receipts keep their existing credit path.
+        await using var transaction = _db.Database.CurrentTransaction is null
+            ? await _db.Database.BeginTransactionAsync(ct) : null;
+        await _dailyLimits.EnsureReservedAsync(ComplianceDailyLimitOperationType.Transfer, transfer.Id,
+            ComplianceDailyLimitTransferPolicy.Subject(transfer), transfer.SourceCurrencyCode, transfer.SourceAmount, ct);
+        if (transaction is not null) await transaction.CommitAsync(ct);
     }
 
     private async Task<Transfer> GetOwnedTransferAsync(

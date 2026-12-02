@@ -571,7 +571,8 @@ public async Task Cancellation_is_blocked_once_payout_record_exists_and_hold_is_
             scope.ServiceProvider.GetRequiredService<ITransferRiskService>(),
             scope.ServiceProvider.GetRequiredService<IComplianceScreeningService>(),
             scope.ServiceProvider.GetRequiredService<IOutboundFundsRestrictionService>(),
-            resolver, channels, liquidity);
+            resolver, channels, liquidity,
+            scope.ServiceProvider.GetRequiredService<IComplianceDailyLimitService>());
         await service.DispatchForTransferAsync(setup.Transfer.Id, "DestinationWalletFixture", setup.UserId);
         await service.DispatchForTransferAsync(setup.Transfer.Id, "DestinationWalletFixture", setup.UserId);
 

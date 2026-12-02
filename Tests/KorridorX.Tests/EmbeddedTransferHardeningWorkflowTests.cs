@@ -507,7 +507,7 @@ public sealed class EmbeddedTransferHardeningWorkflowTests
             BusinessCustomer = customer,
             ProviderCode = ProviderCode.Blaaiz,
             ProviderCustomerId = $"provider-customer-{unique}",
-            ProviderStatus = "ACTIVE",
+            ProviderStatus = "VERIFIED",
             LastSyncedAt = DateTime.UtcNow
         };
 

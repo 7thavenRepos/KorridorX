@@ -12,4 +12,8 @@ public interface IPayoutStatusService
         PayoutStatus newStatus,
         PayoutStatusTransitionContext context,
         PayoutAttempt? attempt = null);
+
+    Task<bool> ApplyTransitionAsync(Payout payout, PayoutStatus newStatus,
+        PayoutStatusTransitionContext context, PayoutAttempt? attempt = null,
+        CancellationToken ct = default);
 }

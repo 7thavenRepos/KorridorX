@@ -13,10 +13,12 @@ namespace KorridorX.Controllers;
 public class ProviderCustomersController : ControllerBase
 {
     private readonly IProviderCustomerService _service;
+    private readonly KorridorX.Configuration.SignaOptions _signa;
 
-    public ProviderCustomersController(IProviderCustomerService service)
+    public ProviderCustomersController(IProviderCustomerService service, Microsoft.Extensions.Options.IOptions<KorridorX.Configuration.SignaOptions>? signa = null)
     {
         _service = service;
+        _signa = signa?.Value ?? new();
     }
 
     [HttpPost("sync")]
@@ -24,6 +26,8 @@ public class ProviderCustomersController : ControllerBase
         [FromBody] SyncProviderCustomerRequestDto request,
         CancellationToken ct)
     {
+        if (_signa.IsEnabled)
+            throw new InvalidOperationException("Use the hosted verification workflow to synchronize verified identity.");
         var result = await _service.SyncMyCustomerAsync(GetUserId(), request, ct);
 
         return Ok(ApiResponses.Ok(

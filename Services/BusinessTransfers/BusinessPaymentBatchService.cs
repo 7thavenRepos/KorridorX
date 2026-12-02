@@ -21,6 +21,7 @@ using KorridorX.Services.Compliance;
 using KorridorX.Services.Security;
 using KorridorX.Services.Fx;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace KorridorX.Services.BusinessTransfers;
@@ -36,6 +37,8 @@ public class BusinessPaymentBatchService : IBusinessPaymentBatchService
     ];
 
     private readonly AppDbContext _db;
+    private readonly IComplianceDailyLimitService _dailyLimits;
+    private readonly IComplianceGateService _complianceGate;
     private readonly IBusinessAccessService _accessService;
     private readonly IReferenceGenerator _referenceGenerator;
     private readonly ITransferStatusService _transferStatusService;
@@ -59,8 +62,28 @@ public class BusinessPaymentBatchService : IBusinessPaymentBatchService
         IComplianceScreeningService screeningService,
         ITransactionMonitoringService transactionMonitoringService,
         IServiceScopeFactory scopeFactory)
+        : this(db, accessService, referenceGenerator, transferStatusService, fundingService, notifications, complianceLimitService, transferRiskService, screeningService, transactionMonitoringService, scopeFactory, DisabledDailyLimitService.Instance, new ComplianceGateService(db))
+    {
+    }
+
+    public BusinessPaymentBatchService(
+        AppDbContext db,
+        IBusinessAccessService accessService,
+        IReferenceGenerator referenceGenerator,
+        ITransferStatusService transferStatusService,
+        IBusinessFundingService fundingService,
+        INotificationQueueService notifications,
+        IComplianceLimitService complianceLimitService,
+        ITransferRiskService transferRiskService,
+        IComplianceScreeningService screeningService,
+        ITransactionMonitoringService transactionMonitoringService,
+        IServiceScopeFactory scopeFactory,
+        IComplianceDailyLimitService dailyLimits,
+        IComplianceGateService complianceGate)
     {
         _db = db;
+        _dailyLimits = dailyLimits ?? throw new ArgumentNullException(nameof(dailyLimits));
+        _complianceGate = complianceGate ?? throw new ArgumentNullException(nameof(complianceGate));
         _accessService = accessService;
         _referenceGenerator = referenceGenerator;
         _transferStatusService = transferStatusService;
@@ -174,152 +197,116 @@ public class BusinessPaymentBatchService : IBusinessPaymentBatchService
     }
 
     public async Task<BusinessPaymentBatchDetailsDto> SubmitAsync(
-        Guid userId,
-        Guid batchId,
-        CancellationToken ct = default)
+        Guid userId, Guid batchId, CancellationToken ct = default)
     {
         var access = await _accessService.EnsurePermissionAsync(userId, BusinessPermission.ManageBatches, ct);
-        var batch = await BatchQuery(access.BusinessProfileId)
-            .FirstOrDefaultAsync(x => x.Id == batchId, ct)
+        var preview = await BatchQuery(access.BusinessProfileId).SingleOrDefaultAsync(x => x.Id == batchId, ct)
             ?? throw new InvalidOperationException("Business payment batch not found.");
-
-        if (batch.Status != BusinessPaymentBatchStatus.ReadyForApproval)
+        if (preview.Status != BusinessPaymentBatchStatus.ReadyForApproval)
             throw new InvalidOperationException("Only a fully validated batch can be submitted.");
+        // Already deferred batches need only freeze the accepted source principal.
+        // Payout-leg refresh remains deferred until execution, as in the existing flow.
+        var alreadyRequiresApproval = access.RequiresTransferApproval &&
+            (!access.TransferApprovalThreshold.HasValue || preview.TotalPayableAmount >= access.TransferApprovalThreshold.Value);
+        // Provider quote refresh and reference valuation stay outside the transaction.
+        var plans = await PrepareAcceptanceAsync(preview, userId, true, !alreadyRequiresApproval, ct);
+        await using var transaction = await _db.Database.BeginTransactionAsync(ct);
+        var batch = await LockBatchAsync(access.BusinessProfileId, batchId, ct);
+        if (batch.Status != BusinessPaymentBatchStatus.ReadyForApproval)
+            throw new InvalidOperationException("This batch changed while it was being prepared. Refresh before submitting.");
         if (batch.InvalidItems > 0 || batch.ValidItems == 0)
             throw new InvalidOperationException("Resolve all invalid batch items before submission.");
-
+        await EnsureBusinessAcceptanceAsync(batch.BusinessProfileId, ct);
+        var preparedPayable = PreparedPayableAmount(batch, plans, BusinessPaymentBatchItemStatus.Valid);
         var requiresApproval = access.RequiresTransferApproval &&
-            (!access.TransferApprovalThreshold.HasValue || batch.TotalPayableAmount >= access.TransferApprovalThreshold.Value);
-
+            (!access.TransferApprovalThreshold.HasValue || preparedPayable >= access.TransferApprovalThreshold.Value);
         batch.SubmittedAt = DateTime.UtcNow;
         batch.LastUpdatedAt = DateTime.UtcNow;
         batch.LastUpdatedByUserId = userId;
-
         if (requiresApproval)
         {
-            await EnsureApprovalCapacityAsync(
-                access,
-                batch.CreatedByUserId ?? userId,
-                BusinessPermission.ApproveBatches,
-                ct);
-
+            await EnsureApprovalCapacityAsync(access, batch.CreatedByUserId ?? userId, BusinessPermission.ApproveBatches, ct);
             batch.Status = BusinessPaymentBatchStatus.PendingApproval;
             batch.RequiredApprovals = access.RequiredTransferApprovals;
-            foreach (var item in batch.Items.Where(x => x.Status == BusinessPaymentBatchItemStatus.Valid))
-                item.Status = BusinessPaymentBatchItemStatus.PendingApproval;
+            await ReservePendingApprovalItemsAsync(batch, plans, userId, transaction, ct);
         }
         else
         {
             batch.Status = BusinessPaymentBatchStatus.Approved;
             batch.RequiredApprovals = 0;
             batch.ApprovedAt = DateTime.UtcNow;
-
-            if (batch.FundingSource == BusinessFundingSource.BusinessWallet)
-            {
-                await _fundingService.EnsureAvailableBalanceAsync(
-                    batch.BusinessProfileId,
-                    batch.SourceCurrencyCode,
-                    batch.Items.Where(x => x.Status == BusinessPaymentBatchItemStatus.Valid)
-                        .Sum(x => x.TotalPayableAmount),
-                    ct);
-            }
-
-            await MaterializeTransfersAsync(batch, userId, ct);
+            await EnsureWholeBatchWalletBalanceAsync(batch, plans, BusinessPaymentBatchItemStatus.Valid, ct);
+            await MaterializeTransfersAsync(batch, userId, plans, false, transaction, ct);
         }
-
         await _db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
         return ToDetailsDto(batch);
     }
 
     public async Task<BusinessPaymentBatchDetailsDto> ApproveAsync(
-        Guid userId,
-        Guid batchId,
-        BusinessPaymentBatchDecisionRequestDto request,
-        CancellationToken ct = default)
+        Guid userId, Guid batchId, BusinessPaymentBatchDecisionRequestDto request, CancellationToken ct = default)
     {
         var access = await _accessService.EnsurePermissionAsync(userId, BusinessPermission.ApproveBatches, ct);
-        var batch = await BatchQuery(access.BusinessProfileId)
-            .FirstOrDefaultAsync(x => x.Id == batchId, ct)
+        var preview = await BatchQuery(access.BusinessProfileId).SingleOrDefaultAsync(x => x.Id == batchId, ct)
             ?? throw new InvalidOperationException("Business payment batch not found.");
-
+        if (preview.Status != BusinessPaymentBatchStatus.PendingApproval)
+            throw new InvalidOperationException("Only a batch pending approval can be approved.");
+        // Final approval may happen after midnight. Refresh the payout leg only;
+        // the accepted source principal and daily reservation remain unchanged.
+        var plans = preview.ApprovalCount + 1 >= preview.RequiredApprovals
+            ? await PrepareAcceptanceAsync(preview, userId, false, true, ct)
+            : new Dictionary<Guid, BatchAcceptancePlan>();
+        await using var transaction = await _db.Database.BeginTransactionAsync(ct);
+        var batch = await LockBatchAsync(access.BusinessProfileId, batchId, ct);
         if (batch.Status != BusinessPaymentBatchStatus.PendingApproval)
             throw new InvalidOperationException("Only a batch pending approval can be approved.");
+        if (batch.ApprovalCount != preview.ApprovalCount || batch.RequiredApprovals != preview.RequiredApprovals)
+            throw new InvalidOperationException("This batch approval changed while it was being prepared. Refresh and retry.");
         if (!access.AllowTransferCreatorApproval && batch.CreatedByUserId == userId)
             throw new InvalidOperationException("The batch creator cannot approve this batch.");
-
-        var alreadyActioned = batch.Approvals.Any(x => x.ActionedByUserId == userId);
-        if (alreadyActioned)
+        if (batch.Approvals.Any(x => x.ActionedByUserId == userId))
             throw new InvalidOperationException("This user has already actioned the batch approval.");
-
-        batch.Approvals.Add(new BusinessApproval
+        await EnsureBusinessAcceptanceAsync(batch.BusinessProfileId, ct);
+        _db.BusinessApprovals.Add(new BusinessApproval
         {
-            BusinessProfileId = batch.BusinessProfileId,
-            BusinessPaymentBatchId = batch.Id,
-            ActionedByUserId = userId,
-            Action = BusinessApprovalAction.Approved,
-            Comment = Clean(request.Comment, 1000)
+            BusinessProfileId = batch.BusinessProfileId, BusinessPaymentBatchId = batch.Id,
+            ActionedByUserId = userId, Action = BusinessApprovalAction.Approved, Comment = Clean(request.Comment, 1000)
         });
         batch.ApprovalCount++;
         batch.LastUpdatedAt = DateTime.UtcNow;
         batch.LastUpdatedByUserId = userId;
-
         if (batch.ApprovalCount >= batch.RequiredApprovals)
         {
             batch.Status = BusinessPaymentBatchStatus.Approved;
             batch.ApprovedAt = DateTime.UtcNow;
-
-            if (batch.FundingSource == BusinessFundingSource.BusinessWallet)
-            {
-                await _fundingService.EnsureAvailableBalanceAsync(
-                    batch.BusinessProfileId,
-                    batch.SourceCurrencyCode,
-                    batch.Items.Where(x => x.Status == BusinessPaymentBatchItemStatus.PendingApproval)
-                        .Sum(x => x.TotalPayableAmount),
-                    ct);
-            }
-
-            await MaterializeTransfersAsync(batch, userId, ct);
-
-            await _notifications.QueueBusinessAsync(
-                batch.BusinessProfileId,
-                "Business payment batch approved",
+            await EnsureWholeBatchWalletBalanceAsync(batch, plans, BusinessPaymentBatchItemStatus.PendingApproval, ct);
+            await MaterializeTransfersAsync(batch, userId, plans, true, transaction, ct);
+            await _notifications.QueueBusinessAsync(batch.BusinessProfileId, "Business payment batch approved",
                 $"Batch {batch.Reference} was approved. {batch.Items.Count(x => x.TransferId.HasValue)} transfer(s) were created.",
-                "BusinessPaymentBatch",
-                batch.Id,
-                ct);
+                "BusinessPaymentBatch", batch.Id, ct);
         }
-
         await _db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
         return ToDetailsDto(batch);
     }
 
     public async Task<BusinessPaymentBatchDetailsDto> RejectAsync(
-        Guid userId,
-        Guid batchId,
-        BusinessPaymentBatchDecisionRequestDto request,
-        CancellationToken ct = default)
+        Guid userId, Guid batchId, BusinessPaymentBatchDecisionRequestDto request, CancellationToken ct = default)
     {
         var access = await _accessService.EnsurePermissionAsync(userId, BusinessPermission.ApproveBatches, ct);
-        var batch = await BatchQuery(access.BusinessProfileId)
-            .FirstOrDefaultAsync(x => x.Id == batchId, ct)
-            ?? throw new InvalidOperationException("Business payment batch not found.");
-
+        await using var transaction = await _db.Database.BeginTransactionAsync(ct);
+        var batch = await LockBatchAsync(access.BusinessProfileId, batchId, ct);
         if (batch.Status != BusinessPaymentBatchStatus.PendingApproval)
             throw new InvalidOperationException("Only a batch pending approval can be rejected.");
         if (!access.AllowTransferCreatorApproval && batch.CreatedByUserId == userId)
             throw new InvalidOperationException("The batch creator cannot reject this batch.");
-
         if (batch.Approvals.Any(x => x.ActionedByUserId == userId))
             throw new InvalidOperationException("This user has already actioned the batch approval.");
-
         var comment = Clean(request.Comment, 1000) ?? "Rejected by an authorized business approver.";
-        batch.Approvals.Add(new BusinessApproval
+        _db.BusinessApprovals.Add(new BusinessApproval
         {
-            BusinessProfileId = batch.BusinessProfileId,
-            BusinessPaymentBatchId = batch.Id,
-            ActionedByUserId = userId,
-            Action = BusinessApprovalAction.Rejected,
-            Comment = comment
+            BusinessProfileId = batch.BusinessProfileId, BusinessPaymentBatchId = batch.Id,
+            ActionedByUserId = userId, Action = BusinessApprovalAction.Rejected, Comment = comment
         });
         batch.Status = BusinessPaymentBatchStatus.Rejected;
         batch.RejectedAt = DateTime.UtcNow;
@@ -327,43 +314,52 @@ public class BusinessPaymentBatchService : IBusinessPaymentBatchService
         batch.LastUpdatedAt = DateTime.UtcNow;
         batch.LastUpdatedByUserId = userId;
         foreach (var item in batch.Items.Where(x => x.TransferId == null))
+        {
+            await ReleaseUnmaterializedDailyAsync(batch, item, comment, userId, ct);
             item.Status = BusinessPaymentBatchItemStatus.Rejected;
-
-        await _notifications.QueueBusinessAsync(
-            batch.BusinessProfileId,
-            "Business payment batch rejected",
-            $"Batch {batch.Reference} was rejected. {comment}",
-            "BusinessPaymentBatch",
-            batch.Id,
-            ct);
-
+        }
+        await _notifications.QueueBusinessAsync(batch.BusinessProfileId, "Business payment batch rejected",
+            $"Batch {batch.Reference} was rejected. {comment}", "BusinessPaymentBatch", batch.Id, ct);
         await _db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
         return ToDetailsDto(batch);
     }
 
     private async Task MaterializeTransfersAsync(
         BusinessPaymentBatch batch,
         Guid actionedByUserId,
+        IReadOnlyDictionary<Guid, BatchAcceptancePlan> plans,
+        bool previouslyAccepted,
+        IDbContextTransaction transaction,
         CancellationToken ct)
     {
         foreach (var item in batch.Items.Where(x =>
                      (x.Status is BusinessPaymentBatchItemStatus.Valid or BusinessPaymentBatchItemStatus.PendingApproval) &&
-                     x.TransferId == null))
+                     x.TransferId == null).OrderBy(x => x.RowNumber))
         {
             var trackedState = CaptureTrackedState();
             var originalQuote = item.TransferQuote;
+            var savepoint = "business_batch_" + item.Id.ToString("N");
+            await transaction.CreateSavepointAsync(savepoint, ct);
 
             try
             {
                 await EnsureDestinationStillValidAsync(item, ct);
-                await RefreshQuoteIfNeededAsync(batch, item, actionedByUserId, ct);
-                var quote = item.TransferQuote
-                    ?? await _db.TransferQuotes.FirstAsync(x => x.Id == item.TransferQuoteId, ct);
+                var quote = await ApplyPreparedQuoteAsync(batch, item, plans, ct);
+                await EnsureFutureTransferAvailableAsync(item, ct);
+                if (previouslyAccepted)
+                    await _dailyLimits.EnsureReservedAsync(ComplianceDailyLimitOperationType.Transfer, item.Id,
+                        BusinessDailySubject(batch.BusinessProfileId), quote.SourceCurrencyCode, quote.SourceAmount, ct);
+                else
+                    await _dailyLimits.ReserveAsync(plans[item.Id].Preparation, actionedByUserId, ct);
 
                 await EnsureBankDestinationEligibleForQuoteProviderAsync(item, quote, ct);
 
                 var transfer = new Transfer
                 {
+                    // This ID was reserved at pending-batch acceptance, before
+                    // any transfer row existed. Approval reuses that exact intent.
+                    Id = item.Id,
                     Reference = await GenerateUniqueTransferReferenceAsync(ct),
                     BusinessProfileId = batch.BusinessProfileId,
                     BusinessBeneficiaryId = item.BusinessBeneficiaryId,
@@ -432,6 +428,8 @@ public class BusinessPaymentBatchService : IBusinessPaymentBatchService
                 item.TransferId = transfer.Id;
                 item.Status = BusinessPaymentBatchItemStatus.TransferCreated;
                 item.ValidationErrors = null;
+                await _db.SaveChangesAsync(ct);
+                await transaction.ReleaseSavepointAsync(savepoint, ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -439,12 +437,18 @@ public class BusinessPaymentBatchService : IBusinessPaymentBatchService
             }
             catch (Exception ex)
             {
+                await transaction.RollbackToSavepointAsync(savepoint, CancellationToken.None);
                 RestoreTrackedState(trackedState);
                 item.Transfer = null;
                 item.TransferId = null;
                 item.TransferQuote = originalQuote;
                 item.Status = BusinessPaymentBatchItemStatus.Failed;
                 item.ValidationErrors = Truncate(ex.Message, 4000);
+                if (previouslyAccepted)
+                    await ReleaseUnmaterializedDailyAsync(batch, item,
+                        "The accepted batch item failed before transfer materialization.", actionedByUserId, ct);
+                await _db.SaveChangesAsync(ct);
+                await transaction.ReleaseSavepointAsync(savepoint, ct);
             }
         }
 
@@ -471,12 +475,198 @@ public class BusinessPaymentBatchService : IBusinessPaymentBatchService
         }
     }
 
+    private async Task<IReadOnlyDictionary<Guid, BatchAcceptancePlan>> PrepareAcceptanceAsync(
+        BusinessPaymentBatch batch, Guid actorId, bool newAcceptance, bool refreshPayoutQuote, CancellationToken ct)
+    {
+        var plans = new Dictionary<Guid, BatchAcceptancePlan>();
+        foreach (var item in batch.Items.Where(x => x.TransferId == null &&
+                     x.Status is BusinessPaymentBatchItemStatus.Valid or BusinessPaymentBatchItemStatus.PendingApproval)
+                     .OrderBy(x => x.RowNumber))
+        {
+            try
+            {
+                if (refreshPayoutQuote)
+                {
+                    await EnsureDestinationStillValidAsync(item, ct);
+                    await RefreshQuoteIfNeededAsync(batch, item, actorId, ct);
+                }
+                var quote = item.TransferQuote
+                    ?? throw new InvalidOperationException("A valid quote is required for the batch item.");
+                if (quote.SourceAmount != item.SourceAmount || quote.SourceCurrencyCode != batch.SourceCurrencyCode)
+                    throw new InvalidOperationException("The batch item principal no longer matches its quote.");
+                plans[item.Id] = new BatchAcceptancePlan(quote.Id, quote.SourceCurrencyCode,
+                    quote.SourceAmount, quote.TotalPayableAmount, null, null);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                plans[item.Id] = new BatchAcceptancePlan(null, batch.SourceCurrencyCode,
+                    item.SourceAmount, item.TotalPayableAmount, null, Truncate(ex.Message, 4000));
+            }
+        }
+        // Complete every payout-leg refresh first. One final fresh reference FX
+        // observation can value all new intents with this subject/currency; each
+        // Reserve still revalidates its own authoritative history under the lock.
+        if (newAcceptance)
+        {
+            ComplianceDailyLimitPreparation? shared = null;
+            foreach (var item in batch.Items.Where(x => plans.TryGetValue(x.Id, out var p) && p.Error is null)
+                         .OrderBy(x => x.RowNumber))
+            {
+                var plan = plans[item.Id];
+                try
+                {
+                    var preparation = shared is not null
+                        ? shared with { OperationId = item.Id, SourcePrincipal = plan.SourcePrincipal }
+                        : await _dailyLimits.PrepareAsync(BusinessDailySubject(batch.BusinessProfileId),
+                            ComplianceDailyLimitOperationType.Transfer, item.Id, plan.SourceCurrencyCode,
+                            plan.SourcePrincipal, ct);
+                    if (preparation is { ExistingReservationId: null, ExpectedReleasedReservationId: null })
+                        shared = preparation;
+                    plans[item.Id] = plan with { Preparation = preparation };
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch (Exception ex)
+                {
+                    plans[item.Id] = plan with { Error = Truncate(ex.Message, 4000) };
+                }
+            }
+        }
+        return plans;
+    }
+
+    private async Task<BusinessPaymentBatch> LockBatchAsync(Guid businessId, Guid batchId, CancellationToken ct)
+    {
+        _db.ChangeTracker.Clear();
+        _ = await _db.BusinessPaymentBatches.FromSqlInterpolated(
+            $"SELECT * FROM \"BusinessPaymentBatches\" WHERE \"Id\" = {batchId} AND \"BusinessProfileId\" = {businessId} AND NOT \"IsDeleted\" FOR UPDATE")
+            .SingleOrDefaultAsync(ct) ?? throw new InvalidOperationException("Business payment batch not found.");
+        if (_db.Database.CurrentTransaction?.SupportsSavepoints != true)
+            throw new InvalidOperationException("Batch acceptance requires database savepoints.");
+        return await BatchQuery(businessId).SingleAsync(x => x.Id == batchId, ct);
+    }
+
+    private async Task<TransferQuote> ApplyPreparedQuoteAsync(BusinessPaymentBatch batch,
+        BusinessPaymentBatchItem item, IReadOnlyDictionary<Guid, BatchAcceptancePlan> plans, CancellationToken ct,
+        bool requireFreshPayoutQuote = true)
+    {
+        if (!plans.TryGetValue(item.Id, out var plan))
+            throw new InvalidOperationException("The batch changed during preparation. Refresh and retry.");
+        if (plan.Error is not null)
+            throw new InvalidOperationException(plan.Error);
+        if (plan.QuoteId is null || item.SourceAmount != plan.SourcePrincipal || batch.SourceCurrencyCode != plan.SourceCurrencyCode)
+            throw new InvalidOperationException("The accepted batch item principal changed. Request a new batch.");
+        var quote = await _db.TransferQuotes.SingleOrDefaultAsync(x => x.Id == plan.QuoteId &&
+            x.BusinessProfileId == batch.BusinessProfileId && !x.IsDeleted, ct)
+            ?? throw new InvalidOperationException("The prepared batch quote is unavailable.");
+        if ((requireFreshPayoutQuote && (quote.IsUsed || quote.IsExpired)) ||
+            quote.SourceAmount != plan.SourcePrincipal || quote.SourceCurrencyCode != plan.SourceCurrencyCode)
+            throw new InvalidOperationException("The prepared batch quote changed or expired. Refresh the batch.");
+        item.TransferQuote = quote;
+        item.TransferQuoteId = quote.Id;
+        CopyQuote(item, quote);
+        return quote;
+    }
+
+    private async Task EnsureWholeBatchWalletBalanceAsync(BusinessPaymentBatch batch,
+        IReadOnlyDictionary<Guid, BatchAcceptancePlan> plans, BusinessPaymentBatchItemStatus status, CancellationToken ct)
+    {
+        if (batch.FundingSource != BusinessFundingSource.BusinessWallet) return;
+        var amount = PreparedPayableAmount(batch, plans, status);
+        await _fundingService.EnsureAvailableBalanceAsync(batch.BusinessProfileId, batch.SourceCurrencyCode, amount, ct);
+    }
+
+    private static decimal PreparedPayableAmount(BusinessPaymentBatch batch,
+        IReadOnlyDictionary<Guid, BatchAcceptancePlan> plans, BusinessPaymentBatchItemStatus status) =>
+        batch.Items.Where(x => x.Status == status).Sum(x =>
+            plans.TryGetValue(x.Id, out var plan) && plan.Error is null ? plan.TotalPayableAmount : x.TotalPayableAmount);
+
+    private async Task ReservePendingApprovalItemsAsync(BusinessPaymentBatch batch,
+        IReadOnlyDictionary<Guid, BatchAcceptancePlan> plans, Guid actorId,
+        IDbContextTransaction transaction, CancellationToken ct)
+    {
+        foreach (var item in batch.Items.Where(x => x.Status == BusinessPaymentBatchItemStatus.Valid && x.TransferId == null)
+                     .OrderBy(x => x.RowNumber))
+        {
+            var snapshot = CaptureTrackedState();
+            var previousQuote = item.TransferQuote;
+            var savepoint = "business_pending_" + item.Id.ToString("N");
+            await transaction.CreateSavepointAsync(savepoint, ct);
+            try
+            {
+                await ApplyPreparedQuoteAsync(batch, item, plans, ct, requireFreshPayoutQuote: false);
+                await EnsureFutureTransferAvailableAsync(item, ct);
+                await _dailyLimits.ReserveAsync(plans[item.Id].Preparation, actorId, ct);
+                item.Status = BusinessPaymentBatchItemStatus.PendingApproval;
+                item.ValidationErrors = null;
+                // The payout quote is intentionally not consumed here. Final
+                // approval may refresh its leg while reusing this principal/day.
+                await _db.SaveChangesAsync(ct);
+                await transaction.ReleaseSavepointAsync(savepoint, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                await transaction.RollbackToSavepointAsync(savepoint, CancellationToken.None);
+                RestoreTrackedState(snapshot);
+                item.TransferQuote = previousQuote;
+                item.Status = BusinessPaymentBatchItemStatus.Failed;
+                item.ValidationErrors = Truncate(ex.Message, 4000);
+                await _db.SaveChangesAsync(ct);
+                await transaction.ReleaseSavepointAsync(savepoint, ct);
+            }
+        }
+        batch.FailedItems = batch.Items.Count(x => x.Status == BusinessPaymentBatchItemStatus.Failed);
+        if (!batch.Items.Any(x => x.Status == BusinessPaymentBatchItemStatus.PendingApproval))
+        {
+            batch.Status = BusinessPaymentBatchStatus.Failed;
+            batch.CompletedAt = DateTime.UtcNow;
+            batch.FailureReason = "No validated batch item could be accepted for approval.";
+        }
+        else if (batch.FailedItems > 0)
+            batch.FailureReason = $"{batch.FailedItems} batch item(s) could not be accepted for approval.";
+    }
+
+    private async Task EnsureFutureTransferAvailableAsync(BusinessPaymentBatchItem item, CancellationToken ct)
+    {
+        if (await _db.Transfers.IgnoreQueryFilters().AsNoTracking().AnyAsync(x => x.Id == item.Id, ct))
+            throw new InvalidOperationException("The batch item operation identity requires reconciliation.");
+    }
+
+    private async Task ReleaseUnmaterializedDailyAsync(BusinessPaymentBatch batch, BusinessPaymentBatchItem item,
+        string reason, Guid actorId, CancellationToken ct)
+    {
+        if (item.TransferId.HasValue || await _db.Transfers.IgnoreQueryFilters().AsNoTracking().AnyAsync(x => x.Id == item.Id, ct) ||
+            await _db.Payouts.AsNoTracking().AnyAsync(x => x.TransferId == item.Id, ct))
+            throw new InvalidOperationException("The batch item has an execution record and requires reconciliation.");
+        var receipt = await _dailyLimits.FindReservationAsync(ComplianceDailyLimitOperationType.Transfer, item.Id,
+            BusinessDailySubject(batch.BusinessProfileId), batch.SourceCurrencyCode, item.SourceAmount, ct);
+        if (receipt is null) return;
+        if (receipt.Status == ComplianceDailyLimitReservationStatus.Consumed)
+            throw new InvalidOperationException("The batch item has recorded outgoing execution and requires review.");
+        await _dailyLimits.ReleaseAsync(receipt.ReservationId, reason, actorId, ct);
+    }
+
+    private async Task EnsureBusinessAcceptanceAsync(Guid businessId, CancellationToken ct)
+    {
+        if (!_dailyLimits.IsEnabled) return;
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        var provider = scope.ServiceProvider.GetRequiredService<IRemittanceProvider>();
+        await _complianceGate.EnsureBusinessCanInitiateMoneyMovementAsync(businessId, provider.ProviderCode, ct);
+    }
+
+    private static ComplianceDailyLimitSubjectKey BusinessDailySubject(Guid businessId) =>
+        new(ComplianceDailyLimitSubjectType.BusinessProfile, businessId, businessId);
+
+    private sealed record BatchAcceptancePlan(Guid? QuoteId, string SourceCurrencyCode, decimal SourcePrincipal,
+        decimal TotalPayableAmount, ComplianceDailyLimitPreparation? Preparation, string? Error);
+
     private IReadOnlyList<TrackedEntrySnapshot> CaptureTrackedState() =>
         _db.ChangeTracker.Entries()
             .Select(entry => new TrackedEntrySnapshot(
                 entry.Entity,
                 entry.State,
-                entry.CurrentValues.Clone()))
+                entry.CurrentValues.Clone(), entry.OriginalValues.Clone()))
             .ToList();
 
     private void RestoreTrackedState(IReadOnlyList<TrackedEntrySnapshot> snapshot)
@@ -495,6 +685,7 @@ public class BusinessPaymentBatchService : IBusinessPaymentBatchService
         {
             var entry = _db.Entry(saved.Entity);
             entry.CurrentValues.SetValues(saved.Values);
+            entry.OriginalValues.SetValues(saved.OriginalValues);
             entry.State = saved.State;
         }
     }
@@ -502,7 +693,8 @@ public class BusinessPaymentBatchService : IBusinessPaymentBatchService
     private sealed record TrackedEntrySnapshot(
         object Entity,
         EntityState State,
-        Microsoft.EntityFrameworkCore.ChangeTracking.PropertyValues Values);
+        Microsoft.EntityFrameworkCore.ChangeTracking.PropertyValues Values,
+        Microsoft.EntityFrameworkCore.ChangeTracking.PropertyValues OriginalValues);
 
     private async Task<BusinessPaymentBatchItem> BuildItemAsync(
         BusinessPaymentBatch batch,

@@ -8,6 +8,8 @@ using KorridorX.Models.Compliance;
 using KorridorX.Models.Enums;
 using KorridorX.Models.Providers;
 using KorridorX.Models.Webhooks;
+using KorridorX.Models.EmbeddedFinance;
+using KorridorX.Models.WalletWithdrawals;
 using KorridorX.Providers.Remittance;
 using KorridorX.Services.Payments;
 using KorridorX.Services.PaymentChannels;
@@ -22,6 +24,7 @@ namespace KorridorX.Services.Webhooks;
 
 public class BlaaizWebhookService : IBlaaizWebhookService
 {
+    private readonly SignaOptions _signaOptions;
     private readonly AppDbContext _db;
     private readonly BlaaizOptions _options;
     private readonly ICollectionStatusService _collectionStatusService;
@@ -48,8 +51,10 @@ public class BlaaizWebhookService : IBlaaizWebhookService
         IDigitalAssetDepositIntentSettlementService digitalAssetDepositIntents,
         BusinessKybNotificationService kybNotifications,
         WalletDepositAccountService walletDepositAccounts,
-        InteracDepositService interacDeposits, InteracAdminService interacRoutes)
+        InteracDepositService interacDeposits, InteracAdminService interacRoutes,
+        IOptions<SignaOptions>? signaOptions = null)
     {
+        _signaOptions = signaOptions?.Value ?? new();
         _db = db;
         _options = options.Value;
         _collectionStatusService = collectionStatusService;
@@ -117,7 +122,9 @@ public class BlaaizWebhookService : IBlaaizWebhookService
                 ct);
 
         var customerStatusEvent = eventType.Equals("customer.status_changed", StringComparison.OrdinalIgnoreCase);
-        var retryableEvent = customerStatusEvent ||
+        var payoutEvent = eventType.StartsWith("payout.", StringComparison.OrdinalIgnoreCase);
+        var atomicFinancialEvent = customerStatusEvent || payoutEvent;
+        var retryableEvent = payoutEvent || customerStatusEvent ||
             eventType.StartsWith("virtual_account.", StringComparison.OrdinalIgnoreCase) ||
             eventType.StartsWith("collection.", StringComparison.OrdinalIgnoreCase) ||
             eventType.StartsWith("auto_deposit_email.", StringComparison.OrdinalIgnoreCase);
@@ -216,12 +223,12 @@ public class BlaaizWebhookService : IBlaaizWebhookService
             throw;
         }
 
-        // A customer state, its email intent and its processed receipt commit together.
-        // Provider/screening failures must never leave a partially approved business.
+        // Payout evidence, its exact capacity receipt, wallet effects and webhook outcome commit together.
+        // Customer approval and its notification intent retain the same atomic boundary.
         IDbContextTransaction? customerTransaction = null;
         try
         {
-            if (customerStatusEvent)
+            if (atomicFinancialEvent)
                 customerTransaction = await _db.Database.BeginTransactionAsync(ct);
             var processed = await RouteEventAsync(eventType, root, data, rawPayload, ct);
             webhook.ProcessingStatus = processed
@@ -263,7 +270,7 @@ public class BlaaizWebhookService : IBlaaizWebhookService
             attempt.ErrorMessage = Truncate(ex.Message, 2000);
             attempt.FinishedAt = now;
 
-            await _db.SaveChangesAsync(customerStatusEvent ? CancellationToken.None : ct);
+            await _db.SaveChangesAsync(atomicFinancialEvent ? CancellationToken.None : ct);
             throw;
         }
         finally
@@ -559,18 +566,34 @@ public class BlaaizWebhookService : IBlaaizWebhookService
             throw new InvalidOperationException("Payout webhook is missing transaction identification.");
         }
 
-        var payout = await _db.Payouts
-            .Include(x => x.Transfer)
-            .Include(x => x.Attempts)
-            .FirstOrDefaultAsync(x =>
-                !x.IsDeleted &&
-                ((!string.IsNullOrWhiteSpace(transactionId) && x.ProviderPayoutId == transactionId) ||
-                 (!string.IsNullOrWhiteSpace(reference) && x.ProviderReference == reference)),
-                ct);
-
-        if (payout is null)
+        var candidates = _db.Payouts.Include(x => x.Transfer).Include(x => x.Attempts)
+            .Where(x => !x.IsDeleted);
+        // Old provider attempts remain addressable after an authorized retry changes the
+        // payout's current provider ID. An identified result never falls back to a reference.
+        if (!string.IsNullOrWhiteSpace(transactionId))
+            candidates = candidates.Where(x => x.ProviderPayoutId == transactionId ||
+                x.Attempts.Any(a => !a.IsDeleted && a.ProviderResponseId == transactionId) ||
+                _db.ProviderTransactions.Any(t => !t.IsDeleted && t.ProviderCode == ProviderCode.Blaaiz &&
+                    t.PayoutId == x.Id && t.ProviderTransactionId == transactionId));
+        else
+            candidates = candidates.Where(x => x.ProviderReference == reference ||
+                _db.ProviderTransactions.Any(t => !t.IsDeleted && t.ProviderCode == ProviderCode.Blaaiz &&
+                    t.PayoutId == x.Id && t.ProviderReference == reference));
+        var matches = await candidates.Take(2).ToListAsync(ct);
+        if (matches.Count > 1)
+            throw new InvalidOperationException("The payout webhook has ambiguous transaction ownership.");
+        var payout = matches.SingleOrDefault();
+        if (payout is null) return false;
+        if (string.IsNullOrWhiteSpace(transactionId))
         {
-            return false;
+            var storedIds = await _db.ProviderTransactions.AsNoTracking()
+                .Where(t => !t.IsDeleted && t.ProviderCode == ProviderCode.Blaaiz &&
+                    t.PayoutId == payout.Id && t.ProviderReference == reference)
+                .Select(t => t.ProviderTransactionId).Distinct().Take(2).ToListAsync(ct);
+            if (storedIds.Count > 1)
+                throw new InvalidOperationException("The payout reference identifies multiple provider attempts.");
+            transactionId = storedIds.SingleOrDefault() ??
+                (string.Equals(reference, payout.ProviderReference, StringComparison.Ordinal) ? payout.ProviderPayoutId : null);
         }
 
         var providerStatus = ReadOptionalString(data, root, "transaction_status", "status")
@@ -590,7 +613,7 @@ public class BlaaizWebhookService : IBlaaizWebhookService
             ValidateMoney(payout.Amount, payout.CurrencyCode, amount, currency);
         }
 
-        var latestAttempt = payout.Attempts.OrderByDescending(x => x.AttemptedAt).FirstOrDefault();
+        var exactAttempt = PayoutAttemptCorrelationPolicy.Resolve(payout, transactionId, reference);
         var metadata = JsonSerializer.Serialize(new
         {
             webhook = true,
@@ -601,10 +624,14 @@ public class BlaaizWebhookService : IBlaaizWebhookService
         });
 
         var payoutStatusChanged = false;
-        if (payout.Status == mappedStatus ||
-            _payoutStatusService.CanTransition(payout.Status, mappedStatus))
+        // Fiat wallet withdrawals are reconciled by their own authoritative GET
+        // workflow. This callback records provider evidence without mutating that
+        // workflow's payout, wallet or daily-capacity state.
+        var walletWithdrawal = payout.RelatedEntityType == nameof(FiatWalletWithdrawal);
+        if (!walletWithdrawal && (exactAttempt?.ComplianceDailyLimitReservationId is not null || payout.Status == mappedStatus ||
+            _payoutStatusService.CanTransition(payout.Status, mappedStatus)))
         {
-            payoutStatusChanged = _payoutStatusService.ApplyTransition(
+            payoutStatusChanged = await _payoutStatusService.ApplyTransitionAsync(
                 payout,
                 mappedStatus,
                 new PayoutStatusTransitionContext(
@@ -615,11 +642,13 @@ public class BlaaizWebhookService : IBlaaizWebhookService
                     ProviderResponseId: transactionId,
                     ResponsePayloadJson: rawPayload,
                     MetadataJson: metadata,
-                    OccurredAt: occurredAt),
-                latestAttempt);
+                    OccurredAt: occurredAt,
+                    IsAuthoritativeProviderOutcome: true),
+                exactAttempt, ct);
         }
 
-        if (payout.Purpose == PaymentOperationPurpose.Withdrawal)
+        if (payout.Purpose == PaymentOperationPurpose.Withdrawal &&
+            payout.ContextEntityType == nameof(BusinessCustomer) && payout.ContextEntityId.HasValue)
         {
             await _embeddedPayoutSettlement.ApplyStatusEffectAsync(
                 payout,
@@ -627,7 +656,8 @@ public class BlaaizWebhookService : IBlaaizWebhookService
                 ct);
         }
 
-        if (payout.Transfer is not null)
+        if (!walletWithdrawal && payout.Transfer is not null &&
+            PayoutAttemptCorrelationPolicy.IsCurrentProviderResult(payout, exactAttempt, transactionId))
         {
             payout.Transfer.ProviderTransferId = transactionId ?? payout.Transfer.ProviderTransferId;
             payout.Transfer.ProviderReference = reference ?? payout.Transfer.ProviderReference;
@@ -713,6 +743,15 @@ public class BlaaizWebhookService : IBlaaizWebhookService
     {
         var customerProfileId = providerCustomer.CustomerProfileId!.Value;
         var customerProfile = providerCustomer.CustomerProfile!;
+        if (_signaOptions.IsEnabled)
+        {
+            if (_db.Database.CurrentTransaction is null)
+                throw new InvalidOperationException("Customer status processing requires its atomic transaction.");
+            var profileKey = $"korridorx:signa-profile:{customerProfileId:D}";
+            await _db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({profileKey}, 0))", ct);
+            await _db.Entry(providerCustomer).ReloadAsync(ct);
+            await _db.Entry(customerProfile).ReloadAsync(ct);
+        }
 
         var kycProfile = await _db.KycProfiles
             .Include(x => x.Applications)
@@ -734,6 +773,31 @@ public class BlaaizWebhookService : IBlaaizWebhookService
 
         var status = MapProviderKycStatus(providerStatus);
         var now = DateTime.UtcNow;
+        if (_signaOptions.IsEnabled)
+        {
+            var signa = await _db.SignaVerificationAttempts.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.CustomerProfileId == customerProfileId &&
+                    x.KycApplicationId == (application == null ? Guid.Empty : application.Id) &&
+                    x.IsCurrent && !x.IsDeleted, ct);
+            if (signa is not null && (signa.AssociatedAtUtc.HasValue && updatedAt < signa.AssociatedAtUtc.Value ||
+                status == KycStatus.Approved &&
+                (signa.SessionStatus != SignaVerificationSessionStatus.Approved || signa.AmlStatus != "CLEAR" ||
+                 signa.ProviderCustomerMappingId != providerCustomer.Id ||
+                 signa.ProviderCustomerId != providerCustomer.ProviderCustomerId ||
+                 signa.AssociationStatus != SignaCustomerAssociationStatus.Linked &&
+                 signa.AssociationStatus != SignaCustomerAssociationStatus.AlreadyVerified)))
+            {
+                // Keep remote status as evidence, without promoting an incomplete hosted
+                // attempt or allowing an old customer event to replace its newer outcome.
+                if (!signa.AssociatedAtUtc.HasValue || updatedAt >= signa.AssociatedAtUtc.Value)
+                {
+                    providerCustomer.ProviderStatus = providerStatus;
+                    providerCustomer.LastSyncedAt = now;
+                    providerCustomer.LastUpdatedAt = now;
+                }
+                return true;
+            }
+        }
 
         providerCustomer.ProviderStatus = providerStatus;
         providerCustomer.LastSyncedAt = now;
@@ -1025,6 +1089,10 @@ public class BlaaizWebhookService : IBlaaizWebhookService
             _db.ProviderTransactions.Add(transaction);
         }
 
+        if (payoutId.HasValue && (transaction.CollectionId.HasValue ||
+            transaction.PayoutId.HasValue && transaction.PayoutId != payoutId ||
+            transaction.TransferId.HasValue && transaction.TransferId != transferId))
+            throw new InvalidOperationException("The provider transaction belongs to a different payment operation.");
         transaction.TransferId = transferId;
         transaction.CollectionId = collectionId ?? transaction.CollectionId;
         transaction.PayoutId = payoutId ?? transaction.PayoutId;

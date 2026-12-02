@@ -150,6 +150,15 @@ builder.Services
 builder.Services.AddSingleton<IValidateOptions<AccountingOptions>, AccountingOptionsValidator>();
 builder.Services.Configure<WalletWithdrawalProcessingOptions>(
     builder.Configuration.GetSection(WalletWithdrawalProcessingOptions.SectionName));
+builder.Services.AddOptions<ComplianceDailyLimitOptions>()
+    .Bind(builder.Configuration.GetSection(ComplianceDailyLimitOptions.SectionName)).ValidateOnStart();
+builder.Services.AddSingleton<IValidateOptions<ComplianceDailyLimitOptions>, ComplianceDailyLimitOptionsValidator>();
+builder.Services.AddOptions<SignaOptions>()
+    .Bind(builder.Configuration.GetSection(SignaOptions.SectionName)).ValidateOnStart();
+builder.Services.AddSingleton<IValidateOptions<SignaOptions>, SignaOptionsValidator>();
+builder.Services.AddOptions<BusinessOwnerSignaOptions>()
+    .Bind(builder.Configuration.GetSection(BusinessOwnerSignaOptions.SectionName)).ValidateOnStart();
+builder.Services.AddSingleton<IValidateOptions<BusinessOwnerSignaOptions>, BusinessOwnerSignaOptionsValidator>();
 builder.Services.AddMemoryCache();
 
 var dataProtection = builder.Services
@@ -269,6 +278,11 @@ builder.Services.AddScoped<IBankDirectoryService, BankDirectoryService>();
 builder.Services.AddScoped<IProviderOperationsQueryService, ProviderOperationsQueryService>();
 builder.Services.AddScoped<RetainedBankDepositRecoveryService>();
 builder.Services.AddScoped<IKycService, KycService>();
+builder.Services.AddScoped<ISignaKycService, SignaKycService>();
+builder.Services.AddScoped<IBusinessOwnerSignaService, BusinessOwnerSignaService>();
+builder.Services.AddScoped<BusinessOwnerSignaWorkflowPolicy>();
+builder.Services.AddScoped<ISignaWebhookService, SignaWebhookService>();
+builder.Services.AddScoped<IBlaaizSignaClient, BlaaizSignaClient>();
 builder.Services.AddScoped<IBusinessKybService, BusinessKybService>();
 builder.Services.AddScoped<BusinessKybNotificationService>();
 builder.Services.AddScoped<IAdminKycService, AdminKycService>();
@@ -281,7 +295,14 @@ builder.Services.AddHttpClient("BlaaizAuth", (serviceProvider, client) =>
     client.BaseAddress = new Uri(options.BaseUrl.TrimEnd('/') + "/");
     client.Timeout = TimeSpan.FromSeconds(options.TimeoutSeconds);
     client.DefaultRequestHeaders.UserAgent.ParseAdd("KorridorX/1.0");
-});
+}).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+
+builder.Services.AddHttpClient("BlaaizSigna", (serviceProvider, client) =>
+{
+    var options = serviceProvider.GetRequiredService<IOptions<BlaaizOptions>>().Value;
+    client.Timeout = TimeSpan.FromSeconds(Math.Clamp(options.TimeoutSeconds, 5, 120));
+    client.DefaultRequestHeaders.UserAgent.ParseAdd("KorridorX/1.0");
+}).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 
 builder.Services.AddHttpClient<IBlaaizApiClient, BlaaizApiClient>((serviceProvider, client) =>
 {
@@ -325,8 +346,10 @@ builder.Services.AddScoped<IConsumerWalletService, ConsumerWalletService>();
 builder.Services.AddScoped<IAccountClosureService, AccountClosureService>();
 builder.Services.AddScoped<IWalletWithdrawalSetupService, WalletWithdrawalSetupService>();
 builder.Services.AddScoped<IWalletWithdrawalFeePreviewService, WalletWithdrawalFeePreviewService>();
-builder.Services.AddScoped<IWalletWithdrawalInitiationService, WalletWithdrawalInitiationService>();
-builder.Services.AddScoped<IWalletWithdrawalExecutionService, WalletWithdrawalExecutionService>();
+builder.Services.AddScoped<IWalletWithdrawalInitiationService>(sp => ActivatorUtilities.CreateInstance<WalletWithdrawalInitiationService>(
+    sp, sp.GetRequiredService<IComplianceDailyLimitService>()));
+builder.Services.AddScoped<IWalletWithdrawalExecutionService>(sp => ActivatorUtilities.CreateInstance<WalletWithdrawalExecutionService>(
+    sp, sp.GetRequiredService<IComplianceDailyLimitService>()));
 builder.Services.AddScoped<IConsumerWalletReceivingAccountService, ConsumerWalletReceivingAccountService>();
 builder.Services.AddScoped<KorridorX.Services.Fx.IAdminTransferFeeService, KorridorX.Services.Fx.AdminTransferFeeService>();
 builder.Services.AddScoped<IConsumerWalletValuationService, ConsumerWalletValuationService>();
@@ -346,10 +369,13 @@ builder.Services.AddScoped<IBusinessBeneficiaryService, BusinessBeneficiaryServi
 builder.Services.AddScoped<IBusinessAccessService, BusinessAccessService>();
 builder.Services.AddScoped<IBusinessUserService, BusinessUserService>();
 builder.Services.AddScoped<IBusinessInvitationService, BusinessInvitationService>();
-builder.Services.AddScoped<IBusinessTransferService, BusinessTransferService>();
-builder.Services.AddScoped<IBusinessPaymentBatchService, BusinessPaymentBatchService>();
+builder.Services.AddScoped<IBusinessTransferService>(sp => ActivatorUtilities.CreateInstance<BusinessTransferService>(
+    sp, sp.GetRequiredService<IComplianceDailyLimitService>()));
+builder.Services.AddScoped<IBusinessPaymentBatchService>(sp => ActivatorUtilities.CreateInstance<BusinessPaymentBatchService>(
+    sp, sp.GetRequiredService<IComplianceDailyLimitService>()));
 builder.Services.AddScoped<IBusinessReportExportService, BusinessReportExportService>();
-builder.Services.AddScoped<IBusinessFundingService, BusinessFundingService>();
+builder.Services.AddScoped<IBusinessFundingService>(sp => ActivatorUtilities.CreateInstance<BusinessFundingService>(
+    sp, sp.GetRequiredService<IComplianceDailyLimitService>()));
 builder.Services.AddScoped<BusinessWalletProvisioningService>();
 builder.Services.AddScoped<IFinancialReservationService, FinancialReservationService>();
 builder.Services.Configure<DigitalAssetComplianceOptions>(
@@ -386,8 +412,12 @@ builder.Services.AddScoped<CollectionAccountProvisioningService>();
 builder.Services.AddScoped<ICollectionAccountProvisioningService>(sp => sp.GetRequiredService<CollectionAccountProvisioningService>());
 builder.Services.AddScoped<BusinessCollectionAccountService>();
 builder.Services.AddScoped<IEmbeddedInboundCollectionService, EmbeddedInboundCollectionService>();
-builder.Services.AddScoped<IEmbeddedFinancePayoutService, EmbeddedFinancePayoutService>();
-builder.Services.AddScoped<IEmbeddedFinanceTransferService, EmbeddedFinanceTransferService>();
+builder.Services.AddScoped<IEmbeddedFinancePayoutService>(sp => ActivatorUtilities.CreateInstance<EmbeddedFinancePayoutService>(
+    sp, sp.GetRequiredService<IComplianceDailyLimitService>()));
+builder.Services.AddScoped<EmbeddedFinancePayoutDispatcher>();
+builder.Services.AddScoped<IEmbeddedFinancePayoutDispatcher>(sp => sp.GetRequiredService<EmbeddedFinancePayoutDispatcher>());
+builder.Services.AddScoped<IEmbeddedFinanceTransferService>(sp => ActivatorUtilities.CreateInstance<EmbeddedFinanceTransferService>(
+    sp, sp.GetRequiredService<IComplianceDailyLimitService>()));
 builder.Services.AddScoped<IEmbeddedTradingService, EmbeddedTradingService>();
 builder.Services.AddScoped<IEmbeddedPayoutSettlementService, EmbeddedPayoutSettlementService>();
 builder.Services.AddScoped<ICollectionAccountProvisioner, BlaaizCollectionAccountProvisioner>();
@@ -445,12 +475,19 @@ builder.Services.AddScoped<IFinancialCloseService, FinancialCloseService>();
 builder.Services.AddScoped<ITreasuryService, TreasuryService>();
 builder.Services.AddScoped<ITransferStatusService, TransferStatusService>();
 builder.Services.AddScoped<TransferReceiptService>();
-builder.Services.AddScoped<ITransferService, TransferService>();
+builder.Services.AddScoped<ITransferService>(sp => ActivatorUtilities.CreateInstance<TransferService>(
+    sp, sp.GetRequiredService<IComplianceDailyLimitService>()));
 builder.Services.AddScoped<ITransactionPinService, TransactionPinService>();
 // Required by collection, payout, and business-funding services.
 builder.Services.AddScoped<IComplianceGateService, ComplianceGateService>();
 builder.Services.AddScoped<IOutboundFundsRestrictionService, OutboundFundsRestrictionService>();
-builder.Services.AddScoped<IComplianceLimitService, ComplianceLimitService>();
+builder.Services.AddSingleton<TimeProvider>(TimeProvider.System);
+builder.Services.AddScoped<IComplianceDailyLimitValuationProvider, ComplianceDailyLimitValuationProvider>();
+builder.Services.AddScoped<IComplianceDailyLimitService, ComplianceDailyLimitService>();
+builder.Services.AddScoped<IAdminDailyLimitService, AdminDailyLimitService>();
+builder.Services.AddScoped<ICustomerDailyBudgetService, CustomerDailyBudgetService>();
+builder.Services.AddScoped<IComplianceLimitService>(sp => ActivatorUtilities.CreateInstance<ComplianceLimitService>(
+    sp, sp.GetRequiredService<IOptions<ComplianceDailyLimitOptions>>()));
 builder.Services.AddScoped<IComplianceCaseService, ComplianceCaseService>();
 builder.Services.AddScoped<IComplianceScreeningService, ComplianceScreeningService>();
 builder.Services.AddScoped<ITransactionMonitoringService, TransactionMonitoringService>();
@@ -467,14 +504,19 @@ builder.Services.AddSingleton<OpenSanctionsScreeningProvider>();
 builder.Services.AddSingleton<ISanctionsScreeningProvider, ScreeningProviderRouter>();
 builder.Services.AddScoped<ICollectionPaymentMethodPolicy, CollectionPaymentMethodPolicy>();
 builder.Services.AddScoped<ICollectionStatusService, CollectionStatusService>();
-builder.Services.AddScoped<ICollectionService, CollectionService>();
-builder.Services.AddScoped<IPayoutStatusService, PayoutStatusService>();
-builder.Services.AddScoped<IPayoutService, PayoutService>();
+builder.Services.AddScoped<ICollectionService>(sp => ActivatorUtilities.CreateInstance<CollectionService>(
+    sp, sp.GetRequiredService<IComplianceDailyLimitService>()));
+builder.Services.AddScoped<IPayoutStatusService>(sp => ActivatorUtilities.CreateInstance<PayoutStatusService>(
+    sp, sp.GetRequiredService<IComplianceDailyLimitService>()));
+builder.Services.AddScoped<IPayoutService>(sp => ActivatorUtilities.CreateInstance<PayoutService>(
+    sp, sp.GetRequiredService<IComplianceDailyLimitService>()));
 builder.Services.AddScoped<IRefundService, RefundService>();
-builder.Services.AddScoped<IProviderReconciliationService, ProviderReconciliationService>();
+builder.Services.AddScoped<IProviderReconciliationService>(sp => ActivatorUtilities.CreateInstance<ProviderReconciliationService>(
+    sp, sp.GetRequiredService<IEmbeddedPayoutSettlementService>()));
 builder.Services.AddHostedService<PayoutDispatchWorker>();
 builder.Services.AddHostedService<KorridorX.BackgroundJobs.WalletWithdrawalProcessingWorker>();
 builder.Services.AddHostedService<BlaaizReconciliationWorker>();
+builder.Services.AddHostedService<SignaReconciliationWorker>();
 builder.Services.AddHostedService<NotificationDeliveryWorker>();
 builder.Services.AddHostedService<EmbeddedWebhookDeliveryWorker>();
 builder.Services.AddHostedService<ComplianceRescreeningWorker>();

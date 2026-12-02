@@ -11,6 +11,7 @@ using KorridorX.Models.FinancialCore;
 using KorridorX.Models.Enums;
 using KorridorX.Models.Payments;
 using KorridorX.Models.Transfers;
+using KorridorX.Services.Compliance;
 using KorridorX.Services.Audit;
 using KorridorX.Services.BusinessTransfers;
 using KorridorX.Services.Notifications;
@@ -23,6 +24,8 @@ namespace KorridorX.Services.BusinessFunding;
 public class BusinessFundingService : IBusinessFundingService
 {
     private readonly AppDbContext _db;
+    private readonly IComplianceDailyLimitService _dailyLimits;
+    private readonly IComplianceGateService _complianceGate;
     private readonly IBusinessAccessService _accessService;
     private readonly ITransferStatusService _transferStatusService;
     private readonly ICollectionService _collectionService;
@@ -36,8 +39,23 @@ public class BusinessFundingService : IBusinessFundingService
         ICollectionService collectionService,
         INotificationQueueService notifications,
         IAuditService auditService)
+        : this(db, accessService, transferStatusService, collectionService, notifications, auditService, DisabledDailyLimitService.Instance, new ComplianceGateService(db))
+    {
+    }
+
+    public BusinessFundingService(
+        AppDbContext db,
+        IBusinessAccessService accessService,
+        ITransferStatusService transferStatusService,
+        ICollectionService collectionService,
+        INotificationQueueService notifications,
+        IAuditService auditService,
+        IComplianceDailyLimitService dailyLimits,
+        IComplianceGateService complianceGate)
     {
         _db = db;
+        _dailyLimits = dailyLimits ?? throw new ArgumentNullException(nameof(dailyLimits));
+        _complianceGate = complianceGate ?? throw new ArgumentNullException(nameof(complianceGate));
         _accessService = accessService;
         _transferStatusService = transferStatusService;
         _collectionService = collectionService;
@@ -588,6 +606,17 @@ public class BusinessFundingService : IBusinessFundingService
         CancellationToken ct = default)
     {
         var access = await _accessService.EnsurePermissionAsync(userId, BusinessPermission.ManageFunding, ct);
+        await using var transaction = await _db.Database.BeginTransactionAsync(ct);
+        var snapshot = await _db.Transfers.AsNoTracking().SingleOrDefaultAsync(x =>
+            x.Id == transferId && x.BusinessProfileId == access.BusinessProfileId && !x.IsDeleted, ct)
+            ?? throw new InvalidOperationException("Business transfer not found.");
+        await _dailyLimits.FindReservationAsync(ComplianceDailyLimitOperationType.Transfer, transferId,
+            new(ComplianceDailyLimitSubjectType.BusinessProfile, access.BusinessProfileId, access.BusinessProfileId),
+            snapshot.SourceCurrencyCode, snapshot.SourceAmount, ct);
+        _db.ChangeTracker.Clear();
+        _ = await _db.Transfers.FromSqlInterpolated(
+            $"SELECT * FROM \"Transfers\" WHERE \"Id\" = {transferId} AND \"BusinessProfileId\" = {access.BusinessProfileId} AND NOT \"IsDeleted\" FOR UPDATE")
+            .SingleOrDefaultAsync(ct) ?? throw new InvalidOperationException("Business transfer not found.");
         var transfer = await _db.Transfers
             .Include(x => x.BusinessProfile)
             .FirstOrDefaultAsync(x =>
@@ -597,8 +626,12 @@ public class BusinessFundingService : IBusinessFundingService
                 ct)
             ?? throw new InvalidOperationException("Business transfer not found.");
 
+        if (transfer.SourceAmount != snapshot.SourceAmount || transfer.SourceCurrencyCode != snapshot.SourceCurrencyCode)
+            throw new InvalidOperationException("The transfer principal changed. Refresh before funding.");
+
         await ReserveTransferAsync(transfer, userId, "BusinessFunding", null, ct);
         await _db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
 
         var reservation = await _db.FinancialReservations
             .AsNoTracking()
@@ -739,6 +772,7 @@ public class BusinessFundingService : IBusinessFundingService
                 break;
 
             case BusinessFundingSource.ExternalCollection:
+                await EnsureExistingDailyFundingAsync(transfer, ct);
                 await _notifications.QueueBusinessAsync(
                     transfer.BusinessProfileId.Value,
                     "Business transfer awaiting funding",
@@ -769,6 +803,7 @@ public class BusinessFundingService : IBusinessFundingService
         {
             throw new InvalidOperationException("This transfer is not configured to use the business wallet.");
         }
+        await EnsureExistingDailyFundingAsync(transfer, ct);
         if (transfer.Status == TransferStatus.PaymentReceived)
         {
             return;
@@ -872,6 +907,7 @@ public class BusinessFundingService : IBusinessFundingService
         {
             return;
         }
+        await EnsureExistingDailyFundingAsync(transfer, ct);
 
         var reservation = await _db.FinancialReservations
             .Include(x => x.FinancialAccount)
@@ -1043,6 +1079,22 @@ public class BusinessFundingService : IBusinessFundingService
             (debitAccount, LedgerPostingSide.Debit, debitBalanceAfter),
             (LedgerBalanceBucket.Available, LedgerPostingSide.Credit, wallet.AvailableBalance));
         return true;
+    }
+
+    private async Task EnsureExistingDailyFundingAsync(Transfer transfer, CancellationToken ct)
+    {
+        if (!transfer.BusinessProfileId.HasValue)
+            throw new InvalidOperationException("Business funding requires the owning company.");
+        if (_dailyLimits.IsEnabled)
+        {
+            if (!Enum.TryParse<ProviderCode>(transfer.ProviderCode, true, out var provider))
+                throw new InvalidOperationException("The transfer provider is unavailable.");
+            await _complianceGate.EnsureBusinessCanInitiateMoneyMovementAsync(transfer.BusinessProfileId.Value, provider, ct);
+        }
+        await _dailyLimits.EnsureReservedAsync(ComplianceDailyLimitOperationType.Transfer, transfer.Id,
+            new ComplianceDailyLimitSubjectKey(ComplianceDailyLimitSubjectType.BusinessProfile,
+                transfer.BusinessProfileId.Value, transfer.BusinessProfileId.Value),
+            transfer.SourceCurrencyCode, transfer.SourceAmount, ct);
     }
 
     private async Task<FinancialAccount> GetOrCreateWalletAsync(

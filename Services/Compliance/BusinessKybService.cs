@@ -306,6 +306,14 @@ public class BusinessKybService : IBusinessKybService
         await using var startLease = await BusinessKybStartLease.AcquireAsync(_db, userId, ct);
         var application = await GetOwnedApplicationAsync(userId, applicationId, true, ct);
         await startLease.LockBusinessAsync(application.BusinessProfileId, ct);
+        // Reload after the shared business lock: a concurrent owner-verification
+        // request must not be followed by a stale identity mutation.
+        _db.ChangeTracker.Clear();
+        application = await GetOwnedApplicationAsync(userId, applicationId, true, ct);
+        if (await _db.BusinessOwnerSignaAttempts.AsNoTracking().AnyAsync(x =>
+                x.BusinessKybApplicationId == application.Id && x.BusinessBeneficialOwnerId == ownerId && x.IsCurrent, ct))
+            throw new InvalidOperationException(
+                "An operator must supersede the current owner verification before editing this owner.");
         EnsureEditable(application);
 
         var owner = application.Owners.FirstOrDefault(x => x.Id == ownerId && !x.IsDeleted)
