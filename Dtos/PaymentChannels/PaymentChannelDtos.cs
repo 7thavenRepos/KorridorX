@@ -29,6 +29,8 @@ public sealed record CreateWalletDepositAccountRequest(Guid ChannelId, bool Prin
 public sealed record PrincipalHolderIdentificationTypeDto(string Label, string CountryCode);
 public sealed record SubmitPrincipalHolderIdentificationRequest(Guid ChannelId,
     string IdentificationValue, bool PrincipalHolderConsent, bool IdentificationDisclosureConsent);
+public sealed record SubmitConsumerWalletIdentificationRequest(Guid ChannelId,
+    string? IdentificationValue, bool IdentificationDisclosureConsent);
 public sealed record WalletDepositAccountDto(Guid Id, Guid WalletId, Guid ChannelId,
     string AssetCode, string Status, bool CanRetry, string? FailureReason, FundingInstructionsDto Instructions);
 public sealed record WithdrawalChannelOptionDto(Guid Id, string DisplayName, string DestinationAssetCode,

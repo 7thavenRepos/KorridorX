@@ -27,6 +27,21 @@ public sealed class WalletDepositAccountsController(WalletDepositAccountService 
     public async Task<IActionResult> Refresh(Guid walletId, [FromBody] CreateWalletDepositAccountRequest request, CancellationToken ct) =>
         Ok(ApiResponses.Ok(await service.GetAsync(Actor(), walletId, request.ChannelId, false, true, ct), "Deposit account status checked."));
 
+    [HttpGet("identification-type")]
+    public async Task<IActionResult> IdentificationType(Guid walletId, [FromQuery] Guid channelId, CancellationToken ct) =>
+        Ok(ApiResponses.Ok(await service.GetUsdConsumerIdentificationTypeAsync(Actor(), walletId, channelId, ct),
+            "USD receiving-account identification requirement checked."));
+
+    [HttpPost("identification")]
+    public async Task<IActionResult> SubmitIdentification(Guid walletId,
+        [FromBody] SubmitConsumerWalletIdentificationRequest request, CancellationToken ct)
+    {
+        await service.SubmitUsdConsumerIdentificationAsync(Actor(), walletId, request.ChannelId,
+            request.IdentificationValue, request.IdentificationDisclosureConsent, ct);
+        return Ok(ApiResponses.Ok(new { submitted = true },
+            "Identification securely submitted. Continue to receiving-account setup."));
+    }
+
     private Guid Actor() => Guid.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out var id)
         ? id : throw new UnauthorizedAccessException("Invalid authenticated user.");
 }

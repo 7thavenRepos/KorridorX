@@ -3,6 +3,7 @@ using System.Text.Json;
 using KorridorX.Data;
 using KorridorX.Dtos.PaymentChannels;
 using KorridorX.Dtos.Payments;
+using KorridorX.Dtos.Wallets;
 using KorridorX.Exceptions;
 using KorridorX.Models.Audit;
 using KorridorX.Models.Enums;
@@ -80,6 +81,21 @@ public sealed class WalletDepositAccountService(AppDbContext db, PaymentChannelS
                 businessCompliance.ProviderCustomerId, liveBusiness.Data.Data.Id, liveBusiness.Data.Data.Type,
                 liveBusiness.Data.Data.VerificationStatus, "business");
         }
+        // Only new/retryable consumer USD creation needs identification. An
+        // existing pending account must retain its lookup-only recovery path.
+        var consumerUsd = !business && context.Wallet.AssetCode == "USD";
+        var consumerUsdCreationConfirmed = false;
+        if (consumerUsd)
+        {
+            var holder = await RequireConsumerUsdContextAsync(user, walletId, channelId, ct);
+            if (holder.ProviderCustomerId != compliance.ProviderCustomerId || holder.Context.CustomerProfileId != context.CustomerProfileId)
+                throw new InvalidOperationException("The receiving-account holder changed. Refresh before continuing.");
+            if (await CanCollectConsumerIdentificationAsync(holder, ct))
+            {
+                RequireConsumerIdentificationPresent(await ReadConsumerUsdIdentityAsync(holder, ct));
+                consumerUsdCreationConfirmed = true;
+            }
+        }
         WalletDepositAccount row; var newRequest = false;
         await using (var tx = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct))
         {
@@ -103,14 +119,19 @@ public sealed class WalletDepositAccountService(AppDbContext db, PaymentChannelS
             {
                 if (existing.IsDeleted || existing.FinancialAccountId != walletId) throw new InvalidOperationException("This provider customer/wallet already belongs to another deposit account. Contact support; it will not be reassigned.");
                 EnsureConnection(existing); row = existing;
-                if (row.Status != "Active" && row.CanRetryCreation)
+                if (row.Status != "Active" && row.CanRetryCreation &&
+                    (!consumerUsd || ConsumerUsdIdentificationPolicy.CanCollect(row.Status, row.CanRetryCreation)))
                 {
+                    if (consumerUsd && !consumerUsdCreationConfirmed)
+                        throw new InvalidOperationException("Receiving-account status changed. Refresh before retrying setup.");
                     row.CanRetryCreation = false; row.Status = "Creating"; row.FailureReason = null;
                     row.LastUpdatedAt = DateTime.UtcNow; newRequest = true;
                 }
             }
             else
             {
+                if (consumerUsd && !consumerUsdCreationConfirmed)
+                    throw new InvalidOperationException("Receiving-account status changed. Refresh before starting setup.");
                 row = new WalletDepositAccount { FinancialAccountId = walletId, PaymentChannelId = channelId,
                     ProviderWalletConfigurationId = choice.Wallet.Id, ProviderWalletId = choice.Wallet.ProviderWalletId,
                     ProviderCustomerId = compliance.ProviderCustomerId, AssetCode = context.Wallet.AssetCode,
@@ -187,6 +208,152 @@ public sealed class WalletDepositAccountService(AppDbContext db, PaymentChannelS
             throw;
         }
     }
+
+    public async Task<ConsumerWalletIdentificationDto?> GetUsdConsumerIdentificationTypeAsync(
+        Guid user, Guid walletId, Guid channelId, CancellationToken ct)
+    {
+        var holder = await RequireConsumerUsdContextAsync(user, walletId, channelId, ct);
+        if (!await CanCollectConsumerIdentificationAsync(holder, ct)) return null;
+        var customer = await ReadConsumerUsdIdentityAsync(holder, ct);
+        if (customer.TinPresence == BlaaizTinPresence.Present) return null;
+        RequireConsumerIdentificationKnown(customer);
+        return await ConsumerIdentificationRequirementAsync(holder, ct);
+    }
+
+    public async Task SubmitUsdConsumerIdentificationAsync(Guid user, Guid walletId, Guid channelId,
+        string? identificationValue, bool identificationDisclosureConsent, CancellationToken ct)
+    {
+        if (!identificationDisclosureConsent)
+            throw new InvalidOperationException("Consent is required before securely sharing identification with the receiving-account provider.");
+        var holder = await RequireConsumerUsdContextAsync(user, walletId, channelId, ct);
+        await RequireConsumerIdentificationCollectionAsync(holder, ct);
+        var customer = await ReadConsumerUsdIdentityAsync(holder, ct);
+        RequireConsumerIdentificationMissing(customer);
+        var requirement = await ConsumerIdentificationRequirementAsync(holder, ct);
+        var value = ConsumerUsdIdentificationPolicy.ValidateValue(identificationValue, requirement);
+
+        // No local transaction or stored identifier: recheck the owner, route,
+        // lifecycle and live provider immediately before the null-only PUT.
+        var current = await RequireConsumerUsdContextAsync(user, walletId, channelId, ct);
+        RequireSameConsumerHolder(holder, current);
+        await RequireConsumerIdentificationCollectionAsync(current, ct);
+        RequireConsumerIdentificationMissing(await ReadConsumerUsdIdentityAsync(current, ct));
+        var updated = await api.UpdateIndividualCustomerTinAsync(current.ProviderCustomerId, value,
+            current.Context.CustomerProfileId!.Value, ct);
+        if (updated.Data?.Data is not { } updatedCustomer)
+            throw new InvalidOperationException("The provider's identification update could not be confirmed. Check its status before continuing.");
+        BusinessPrincipalReceivingAccountPolicy.RequireVerifiedProviderCustomer(current.ProviderCustomerId,
+            updatedCustomer.Id, updatedCustomer.Type, updatedCustomer.VerificationStatus, "individual");
+        if (updatedCustomer.Country is not null)
+            ConsumerUsdIdentificationPolicy.RequireIdentity(updatedCustomer, current.ProviderCustomerId, current.Context.CountryCode);
+        // A successful PUT may omit the sensitive field. Confirm presence using
+        // a fresh, typed GET; never infer it from a redacted RawResponseJson.
+        RequireConsumerIdentificationPresent(await ReadConsumerUsdIdentityAsync(current, ct));
+        RequireSameConsumerHolder(current, await RequireConsumerUsdContextAsync(user, walletId, channelId, ct));
+    }
+
+    private async Task<ConsumerUsdHolder> RequireConsumerUsdContextAsync(Guid user, Guid walletId, Guid channelId,
+        CancellationToken ct)
+    {
+        var context = await contexts.LoadAsync(user, walletId, false, true, true, ct);
+        if (context.Wallet.AssetCode != "USD" || context.CustomerProfileId is not { } profileId ||
+            !await db.CustomerProfiles.AsNoTracking().AnyAsync(x => x.Id == profileId && x.UserId == user &&
+                x.CustomerType == CustomerType.Individual && !x.IsDeleted, ct))
+            throw new InvalidOperationException("Identification is available only for your individual USD receiving wallet.");
+        // LoadAsync can return an already-tracked wallet. Check the persisted
+        // ownership/status again so a concurrent freeze is not hidden by it.
+        if (!await db.FinancialAccounts.AsNoTracking().AnyAsync(x => x.Id == walletId && x.OwnerId == user &&
+            x.OwnerType == FinancialAccountOwnerType.User && x.AccountType == FinancialAccountType.Customer &&
+            x.AssetCode == "USD" && x.Status == FinancialAccountStatus.Active && !x.IsDeleted, ct))
+            throw new InvalidOperationException("The individual USD wallet must still be active before identification can be submitted.");
+        var choice = await channels.RequireDepositAsync(channelId, context.CountryCode, "USD", false,
+            true, PaymentMethod.VirtualAccount, 0, ct)
+            ?? throw new InvalidOperationException("Select an active individual USD receiving channel.");
+        if (choice.Capability.Code != BlaaizChannelCapabilities.VirtualAccount)
+            throw new InvalidOperationException("Select an individual USD receiving channel.");
+        var compliance = await contexts.EnsureComplianceAsync(context, ct);
+        if (await db.SignaVerificationAttempts.AsNoTracking().AnyAsync(x => x.CustomerProfileId == profileId && x.IsCurrent &&
+            (x.IsDeleted || x.SessionStatus != SignaVerificationSessionStatus.Approved ||
+             x.AssociationStatus != SignaCustomerAssociationStatus.Linked && x.AssociationStatus != SignaCustomerAssociationStatus.AlreadyVerified ||
+             x.ProviderCustomerId != compliance.ProviderCustomerId), ct))
+            throw new InvalidOperationException("Complete hosted identity verification and its provider association before setting up receiving details.");
+        return new(context, choice, compliance.ProviderCustomerId, wallets.ConnectionKey);
+    }
+
+    private async Task<bool> CanCollectConsumerIdentificationAsync(ConsumerUsdHolder holder, CancellationToken ct)
+    {
+        var rows = await db.WalletDepositAccounts.AsNoTracking().Where(x =>
+            x.FinancialAccountId == holder.Context.Wallet.Id && x.Environment == channels.EnvironmentName).ToListAsync(ct);
+        if (rows.Count > 1) throw new InvalidOperationException("Several receiving-account records require review before identification can be submitted.");
+        var row = rows.SingleOrDefault();
+        if (row is not null)
+        {
+            EnsureConnection(row);
+            if (row.IsDeleted || row.AssetCode != "USD" || row.ProviderCustomerId != holder.ProviderCustomerId ||
+                row.ProviderWalletConfigurationId != holder.Choice.Wallet.Id || row.ProviderWalletId != holder.Choice.Wallet.ProviderWalletId)
+                throw new InvalidOperationException("The receiving account belongs to a different identity or route. Contact support before continuing.");
+        }
+        if (await db.WalletDepositAccounts.AsNoTracking().AnyAsync(x => x.Environment == channels.EnvironmentName &&
+            x.ProviderWalletId == holder.Choice.Wallet.ProviderWalletId && x.ProviderCustomerId == holder.ProviderCustomerId &&
+            x.FinancialAccountId != holder.Context.Wallet.Id, ct))
+            throw new InvalidOperationException("This provider identity and route already belong to another receiving account.");
+        return ConsumerUsdIdentificationPolicy.CanCollect(row?.Status, row?.CanRetryCreation ?? false);
+    }
+
+    private async Task RequireConsumerIdentificationCollectionAsync(ConsumerUsdHolder holder, CancellationToken ct)
+    {
+        if (!await CanCollectConsumerIdentificationAsync(holder, ct))
+            throw new InvalidOperationException("Receiving-account setup has already started. Check its status instead of submitting identification again.");
+    }
+
+    private async Task<BlaaizCustomerData> ReadConsumerUsdIdentityAsync(ConsumerUsdHolder holder, CancellationToken ct)
+    {
+        var result = await api.GetCustomerAsync(holder.ProviderCustomerId, holder.Context.CustomerProfileId!.Value, ct);
+        var customer = result.Data?.Data
+            ?? throw new InvalidOperationException("The provider's receiving-account holder could not be confirmed.");
+        ConsumerUsdIdentificationPolicy.RequireIdentity(customer, holder.ProviderCustomerId, holder.Context.CountryCode);
+        return customer;
+    }
+
+    private async Task<ConsumerWalletIdentificationDto> ConsumerIdentificationRequirementAsync(ConsumerUsdHolder holder, CancellationToken ct)
+    {
+        var info = await api.GetIndividualIdentificationTypeAsync(holder.ProviderCustomerId, holder.Context.CustomerProfileId!.Value, ct);
+        var requirement = info.Data?.ResolvedIdentification
+            ?? throw new InvalidOperationException("The provider's identification requirement could not be confirmed.");
+        return ConsumerUsdIdentificationPolicy.Requirement(requirement, holder.Context.CountryCode);
+    }
+
+    private static void RequireSameConsumerHolder(ConsumerUsdHolder expected, ConsumerUsdHolder current)
+    {
+        if (expected.Context.CustomerProfileId != current.Context.CustomerProfileId ||
+            expected.ProviderCustomerId != current.ProviderCustomerId || expected.Context.CountryCode != current.Context.CountryCode ||
+            expected.Choice.Wallet.Id != current.Choice.Wallet.Id || expected.Choice.Wallet.ProviderWalletId != current.Choice.Wallet.ProviderWalletId ||
+            expected.ConnectionKey != current.ConnectionKey)
+            throw new InvalidOperationException("The receiving-account identity or route changed. Check its status before continuing.");
+    }
+
+    private static void RequireConsumerIdentificationKnown(BlaaizCustomerData customer)
+    {
+        if (customer.TinPresence == BlaaizTinPresence.Unknown)
+            throw new InvalidOperationException("The provider could not confirm your identification status. Check receiving-account status or contact support before continuing.");
+    }
+
+    private static void RequireConsumerIdentificationMissing(BlaaizCustomerData customer)
+    {
+        RequireConsumerIdentificationKnown(customer);
+        if (customer.TinPresence != BlaaizTinPresence.Missing)
+            throw new InvalidOperationException("Your identification is already present. Check receiving-account status and continue setup without submitting it again.");
+    }
+
+    private static void RequireConsumerIdentificationPresent(BlaaizCustomerData customer)
+    {
+        RequireConsumerIdentificationKnown(customer);
+        if (customer.TinPresence != BlaaizTinPresence.Present)
+            throw new InvalidOperationException("Complete the required USD identification step before receiving-account setup.");
+    }
+
+    private sealed record ConsumerUsdHolder(WalletFundingContext Context, PaymentChannelChoice Choice,
+        string ProviderCustomerId, string ConnectionKey);
 
     /// <summary>
     /// Resolve the provider's country-specific identification label for a USD

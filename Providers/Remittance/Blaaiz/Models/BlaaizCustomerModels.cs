@@ -252,6 +252,25 @@ public sealed class BlaaizIdentificationTypeData
 
 public sealed class BlaaizCustomerData
 {
+    private bool _tinRead;
+    private BlaaizTinPresence _tinPresence;
+
+    [JsonPropertyName("country")]
+    public string? Country { get; set; }
+
+    // Retain only presence, never the identifier. Omission or conflicting
+    // duplicate fields remains unknown rather than permission to overwrite.
+    [JsonPropertyName("tin")]
+    public BlaaizTinPresence TinPresence
+    {
+        get => _tinPresence;
+        set
+        {
+            _tinPresence = _tinRead && _tinPresence != value ? BlaaizTinPresence.Unknown : value;
+            _tinRead = true;
+        }
+    }
+
     [JsonPropertyName("id")]
     public string Id { get; set; } = "";
 

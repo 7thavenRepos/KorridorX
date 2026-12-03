@@ -42,6 +42,8 @@ jobs:
       Hosting__SwaggerEnabled: false
       Hosting__JsonConsoleLogging: true
       Blaaiz__IsEnabled: false
+      Signa__IsEnabled: false
+      BusinessOwnerSigna__IsEnabled: false
       ComplianceScreening__IsEnabled: false
       ComplianceScreening__TransactionMonitoring__IsEnabled: false
       Security__TransferRisk__IsEnabled: false
@@ -74,6 +76,125 @@ jobs:
 
       - name: Test
         run: dotnet test KorridorX.slnx --configuration Release --no-build --logger "trx;LogFileName=test-results.trx" --results-directory artifacts/test-results
+
+      - name: Verify individual USD PostgreSQL workflow tests
+        run: |
+          python3 - <<'PY'
+          from collections import Counter
+          from pathlib import Path
+          import json
+          import sys
+          import uuid
+          import xml.etree.ElementTree as ET
+
+          target_class = "KorridorX.Tests.ConsumerUsdIdentificationDatabaseTests"
+          expected = {
+              "Explicit_identification_then_separate_setup_creates_once_and_pending_recovery_does_not_recollect",
+              "Uncertain_account_creation_remains_lookup_only_even_when_provider_identifier_is_unknown",
+              "Explicit_rejection_rechecks_identification_then_looks_up_before_any_creation_retry",
+          }
+          ns = {"t": "http://microsoft.com/schemas/VisualStudio/TeamTest/2010"}
+          results_root = Path("artifacts/test-results")
+          report_path = results_root / "individual-usd-receiving-database-summary.json"
+          report = {"status": "FAILED", "class": target_class,
+                    "expected": sorted(expected), "results": [], "issues": []}
+
+          def require(condition, message):
+              if not condition:
+                  raise ValueError(message)
+
+          def identifier(value, label):
+              require(bool(value), "Missing " + label)
+              return str(uuid.UUID(value))
+
+          try:
+              files = sorted(results_root.rglob("*.trx"))
+              require(bool(files), "No TRX files were produced by the full test run.")
+              definitions_seen = Counter()
+              results_seen = Counter()
+              execution_ids_seen = set()
+              for path in files:
+                  root = ET.parse(path).getroot()
+                  require(root.tag == "{" + ns["t"] + "}TestRun", "Unexpected TRX document root.")
+                  summaries = root.findall("t:ResultSummary", ns)
+                  require(len(summaries) == 1, "Missing or duplicate TRX run summary.")
+                  summary = summaries[0]
+                  require(summary.get("outcome") in {"Passed", "Completed"}, "TRX run did not complete successfully.")
+                  require(summary.find("t:Output/t:ErrorInfo", ns) is None, "TRX run contains an error.")
+                  for info in root.findall(".//t:RunInfo", ns):
+                      require(info.get("outcome", "").lower() not in {"error", "failed", "aborted", "timeout"},
+                              "TRX run contains a failed run-level diagnostic.")
+                  counters = summary.find("t:Counters", ns)
+                  require(counters is not None, "TRX run counters are missing.")
+                  for name in ("failed", "error", "aborted", "timeout", "disconnected"):
+                      require(counters.get(name) is not None and int(counters.get(name)) == 0,
+                              "TRX run has a missing or nonzero " + name + " count.")
+
+                  all_definitions = root.findall("t:TestDefinitions/t:UnitTest", ns)
+                  definition_ids = Counter()
+                  for item in all_definitions:
+                      try:
+                          definition_ids[str(uuid.UUID(item.get("id", "")))] += 1
+                      except ValueError:
+                          pass
+                  relevant = {}
+                  for item in all_definitions:
+                      methods = item.findall("t:TestMethod", ns)
+                      if not any(method.get("className") == target_class for method in methods):
+                          continue
+                      require(len(methods) == 1, "Target test has ambiguous method metadata.")
+                      method = methods[0].get("name")
+                      require(method in expected, "Unexpected method in the target database-test class.")
+                      require(item.get("name") == target_class + "." + method, "Target definition name differs from its method.")
+                      test_id = identifier(item.get("id"), "target definition test ID")
+                      require(definition_ids[test_id] == 1, "Duplicate target definition ID.")
+                      executions = item.findall("t:Execution", ns)
+                      require(len(executions) == 1, "Target test has missing or duplicate execution metadata.")
+                      execution_id = identifier(executions[0].get("id"), "target definition execution ID")
+                      require(execution_id not in execution_ids_seen, "Duplicate target definition execution ID.")
+                      execution_ids_seen.add(execution_id)
+                      require(test_id not in relevant, "Duplicate target definition ID.")
+                      relevant[test_id] = (method, execution_id)
+                      definitions_seen[method] += 1
+
+                  for item in root.findall("t:Results/t:UnitTestResult", ns):
+                      raw_id = item.get("testId", "")
+                      named_target = item.get("testName", "").startswith(target_class + ".")
+                      try:
+                          normalized_id = str(uuid.UUID(raw_id)) if raw_id else ""
+                      except ValueError:
+                          require(not named_target, "Target result has an invalid test ID.")
+                          continue
+                      if normalized_id not in relevant and not named_target:
+                          continue
+                      require(normalized_id in relevant, "Target result has no matching definition.")
+                      method, execution_id = relevant[normalized_id]
+                      require(item.get("testName") == target_class + "." + method, "Target result name differs from its definition.")
+                      require(identifier(item.get("executionId"), "target result execution ID") == execution_id,
+                              "Target result execution ID differs from its definition.")
+                      require(item.get("outcome") == "Passed", "Target database test did not pass: " + method)
+                      require(item.find(".//t:ErrorInfo", ns) is None, "Target database test contains an error.")
+                      results_seen[method] += 1
+                      require(results_seen[method] == 1, "Duplicate target test result: " + method)
+                      report["results"].append({"method": method, "outcome": "Passed",
+                                                "testId": normalized_id, "executionId": execution_id,
+                                                "trx": path.relative_to(results_root).as_posix()})
+
+              expected_counts = Counter({method: 1 for method in expected})
+              require(definitions_seen == expected_counts, "The TRX definitions do not contain each of the three required methods exactly once.")
+              require(results_seen == expected_counts, "The TRX results do not contain each of the three required methods exactly once.")
+              report.update(status="PASSED", passed=3, failed=0, skipped=0, trxFiles=len(files))
+          except Exception as error:
+              report["issues"].append(str(error))
+          finally:
+              results_root.mkdir(parents=True, exist_ok=True)
+              report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+          print("Individual USD PostgreSQL gate: " + report["status"])
+          if report["status"] != "PASSED":
+              print("See " + report_path.as_posix(), file=sys.stderr)
+              sys.exit(1)
+          PY
 
       - name: Generate idempotent migration script
         run: dotnet ef migrations script --idempotent --no-build --configuration Release --output artifacts/migrations.sql

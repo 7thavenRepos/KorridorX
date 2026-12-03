@@ -51,9 +51,12 @@ public sealed class ConsumerWalletReceivingAccountService(
             var row = await db.WalletDepositAccounts.AsNoTracking().SingleOrDefaultAsync(x =>
                 x.FinancialAccountId == walletId && x.PaymentChannelId == channelId &&
                 x.Environment == channels.EnvironmentName && x.ConnectionKey == providerWallets.ConnectionKey && !x.IsDeleted, ct);
-            if (row is not null) return Describe(WalletDepositAccountService.ToDto(row, channelId));
+            if (row is not null && (row.AssetCode != "USD" || row.Status is "Active" or "Pending" or "Creating"))
+                return Describe(WalletDepositAccountService.ToDto(row, channelId));
+            var usd = row?.AssetCode == "USD" || await db.FinancialAccounts.AsNoTracking()
+                .AnyAsync(x => x.Id == walletId && x.AssetCode == "USD", ct);
             return new("ActionRequired", "Your wallet was added. Receiving-account setup could not be completed. Check the account status or contact support.",
-                channelId, null, true);
+                channelId, row is null ? null : WalletDepositAccountService.ToDto(row, channelId), !usd);
         }
     }
 
@@ -105,11 +108,34 @@ public sealed class ConsumerWalletReceivingAccountService(
                 selected.Channel.Id, null, false), selected.Channel.Id, false);
         }
 
+        if (context.Wallet.AssetCode == "USD" &&
+            ConsumerUsdIdentificationPolicy.CanCollect(saved?.Status, saved?.CanRetryCreation ?? false))
+        {
+            try
+            {
+                var identification = await accounts.GetUsdConsumerIdentificationTypeAsync(userId, walletId, selected.Channel.Id, ct);
+                if (identification is not null)
+                    return new(new("ActionRequired", "Your banking provider needs an identification number before this USD receiving account can be requested.",
+                        selected.Channel.Id, saved is null ? null : WalletDepositAccountService.ToDto(saved, selected.Channel.Id),
+                        false, identification), selected.Channel.Id, false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception error) when (error is ProviderIntegrationException or HttpRequestException or
+                OperationCanceledException or InvalidOperationException)
+            {
+                logger.LogWarning("USD receiving-account requirements could not be confirmed for wallet {WalletId}; error type {ErrorType}.",
+                    walletId, error.GetType().Name);
+                return new(new("ActionRequired", "Your banking provider's receiving-account requirements could not be confirmed. Check the account status or contact support before continuing.",
+                    selected.Channel.Id, saved is null ? null : WalletDepositAccountService.ToDto(saved, selected.Channel.Id), false),
+                    selected.Channel.Id, false);
+            }
+        }
+
         if (saved is null)
             return new(new("NotStarted", "Your receiving account is ready to be requested. Setup starts automatically when you add this wallet or open Add money.",
                 selected.Channel.Id, null, true), selected.Channel.Id, true);
         var status = Describe(WalletDepositAccountService.ToDto(saved, selected.Channel.Id));
-        return new(status, selected.Channel.Id, saved.Status is "Creating" or "Pending" || saved.CanRetryCreation);
+        return new(status, selected.Channel.Id, saved.Status is "Creating" or "Pending" || status.CanRetry);
     }
 
     private static ConsumerWalletReceivingAccountDto Describe(WalletDepositAccountDto account) =>
@@ -117,7 +143,8 @@ public sealed class ConsumerWalletReceivingAccountService(
         {
             "Active" when account.Instructions.IsReady => new("Ready", "Your receiving account is ready. Use the bank details below to add money.", account.ChannelId, account, false),
             "Creating" or "Pending" => new("Pending", "Your banking provider is preparing the receiving account. Check its status again shortly; bank details appear after confirmation.", account.ChannelId, account, false),
-            _ => new("ActionRequired", account.FailureReason ?? "Receiving-account setup needs attention. Contact support before sending money.", account.ChannelId, account, account.CanRetry)
+            _ => new("ActionRequired", account.FailureReason ?? "Receiving-account setup needs attention. Contact support before sending money.", account.ChannelId, account,
+                account.AssetCode == "USD" ? ConsumerUsdIdentificationPolicy.CanCollect(account.Status, account.CanRetry) : account.CanRetry)
         };
 
     private static Inspection Blocked(string status, string message) => new(new(status, message, null, null, false), null, false);

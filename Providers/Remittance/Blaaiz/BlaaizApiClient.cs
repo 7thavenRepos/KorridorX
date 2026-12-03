@@ -444,8 +444,9 @@ public class BlaaizApiClient : IBlaaizApiClient
             null,
             null,
             null,
-            RedactCustomerResponse,
-            ct);
+            RedactIndividualCustomerResponse,
+            ct,
+            suppressIndividualCustomerDetails: true);
     }
 
     public Task<BlaaizApiResult<BlaaizIdentificationTypeEnvelope>> GetIndividualIdentificationTypeAsync(
@@ -490,8 +491,9 @@ public class BlaaizApiClient : IBlaaizApiClient
             endpoint,
             wireBody,
             auditBody,
-            null, null, null, RedactCustomerResponse, ct,
-            sensitiveValue: tin);
+            null, null, null, RedactIndividualCustomerResponse, ct,
+            sensitiveValue: tin,
+            suppressIndividualCustomerDetails: true);
     }
 
     public Task<BlaaizApiResult<BlaaizKycUploadUrlResponse>> RequestKycUploadUrlAsync(
@@ -1063,7 +1065,7 @@ public class BlaaizApiClient : IBlaaizApiClient
                     rawResponse, $"Blaaiz request failed with HTTP {(int)response.StatusCode}.",
                     BlaaizErrorDetails.ResponseReference(response));
                 var message = suppressIndividualCustomerDetails
-                    ? "Blaaiz could not create the individual customer. Review the request using its correlation reference."
+                    ? "Blaaiz could not complete the individual-customer request. Review it using its correlation reference."
                     : BlaaizErrorDetails.Safe(providerError.Format(), sensitiveValue);
                 if (useInteracRegistrationReadToken && response.StatusCode == System.Net.HttpStatusCode.Forbidden)
                     message = "Blaaiz denied Interac registration reads. Confirm interac-auto-deposit-email:read and API/IP access are authorized for the current provider connection.";
@@ -1152,7 +1154,7 @@ public class BlaaizApiClient : IBlaaizApiClient
             // to this transfer's intended operation, without copying OAuth bodies.
             stopwatch.Stop();
             var message = suppressIndividualCustomerDetails
-                ? "Blaaiz could not authorize individual-customer creation."
+                ? "Blaaiz could not authorize the individual-customer request."
                 : BlaaizErrorDetails.Safe(ex.Message, sensitiveValue);
             await _auditService.FailAsync(requestLogId, ex.ProviderStatusCode, null,
                 message, stopwatch.ElapsedMilliseconds, CancellationToken.None);
@@ -1174,7 +1176,7 @@ public class BlaaizApiClient : IBlaaizApiClient
                 requestLogId,
                 null,
                 null,
-                suppressIndividualCustomerDetails ? "Individual-customer creation did not return a confirmed result."
+                suppressIndividualCustomerDetails ? "The individual-customer request did not return a confirmed result."
                     : BlaaizErrorDetails.Safe(ex.Message, sensitiveValue),
                 stopwatch.ElapsedMilliseconds,
                 CancellationToken.None);

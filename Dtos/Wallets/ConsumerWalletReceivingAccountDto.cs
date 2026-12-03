@@ -7,4 +7,7 @@ public sealed record ConsumerWalletReceivingAccountDto(
     string Message,
     Guid? ChannelId,
     WalletDepositAccountDto? Account,
-    bool CanRetry);
+    bool CanRetry,
+    ConsumerWalletIdentificationDto? Identification = null);
+
+public sealed record ConsumerWalletIdentificationDto(string Label, string CountryCode);
