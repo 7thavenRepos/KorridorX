@@ -355,7 +355,7 @@ public sealed class EmbeddedFinanceRuntimeEnforcementContractTests
             Path.Combine(
                 "Services",
                 "EmbeddedFinance",
-                "EmbeddedFinancePayoutService.cs"));
+                "EmbeddedFinancePayoutDispatcher.cs"));
 
         var digitalAssets = ReadRepositoryFile(
             Path.Combine(
@@ -370,8 +370,8 @@ public sealed class EmbeddedFinanceRuntimeEnforcementContractTests
 
         AssertFinalOutboundGate(
             embeddedPayout,
-            "await _outboundFundsRestrictions.EnsureBusinessCustomerOutboundAllowedAsync(",
-            "var result = await _provider.InitiatePayoutAsync(");
+            "await restrictions.EnsureBusinessCustomerOutboundAllowedAsync(",
+            "var result = await provider.InitiatePayoutAsync(");
 
         AssertFinalOutboundGate(
             digitalAssets,

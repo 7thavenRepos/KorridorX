@@ -166,6 +166,11 @@ public sealed class EmbeddedFinancePayoutDispatcher(
         Guid? responseLogId = null;
         try
         {
+            // Recheck after the durable claim and immediately before the POST.
+            // A restriction may have been added while the claim was committing.
+            if (restrictions is not null)
+                await restrictions.EnsureBusinessCustomerOutboundAllowedAsync(plan.Subject.SubjectId,
+                    "embedded_finance_payout_provider_dispatch", ct);
             var result = await provider.InitiatePayoutAsync(plan.Request!, ct);
             responseLogId = result.ProviderRequestLogId;
             if (string.IsNullOrWhiteSpace(result.ProviderTransactionId) || result.ProviderRequestLogId == Guid.Empty ||

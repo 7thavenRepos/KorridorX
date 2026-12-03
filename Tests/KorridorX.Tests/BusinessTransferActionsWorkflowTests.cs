@@ -470,7 +470,9 @@ public sealed class BusinessTransferActionsWorkflowTests(ReleaseCandidateDatabas
         ActivatorUtilities.CreateInstance<BusinessTransferService>(services, db,
             new BusinessAccessService(db, new SelectedBusiness(scenario.BusinessId)),
             new TransferStatusService(db, services.GetRequiredService<IEmbeddedWebhookOutboxStager>()),
-            new FinancialReservationService(db, services.GetRequiredService<IOutboundFundsRestrictionService>()));
+            new FinancialReservationService(db, services.GetRequiredService<IOutboundFundsRestrictionService>()),
+            ActivatorUtilities.CreateInstance<ComplianceDailyLimitService>(services, db),
+            new ComplianceGateService(db));
 
     // Exercise the durable conditional Processing claim used before the provider
     // POST in PayoutService. No provider adapter is called by these lock tests.
