@@ -2,6 +2,7 @@ using System.Data;
 using KorridorX.Configuration;
 using KorridorX.Data;
 using KorridorX.Dtos.Compliance;
+using KorridorX.Exceptions;
 using KorridorX.Models.Compliance;
 using KorridorX.Models.Enums;
 using KorridorX.Services.BusinessTransfers;
@@ -40,15 +41,15 @@ public sealed class CustomerDailyBudgetService(AppDbContext db, IBusinessAccessS
         var review = await db.ComplianceDailyLimitReservations.IgnoreQueryFilters().AsNoTracking().Where(x => x.RequiresOperationalReview)
             .Join(db.ComplianceDailyLimitUsages.IgnoreQueryFilters(), r => r.UsageId, u => u.Id, (r, u) => u)
             .AnyAsync(u => u.SubjectType == type && u.SubjectId == subjectId, ct);
-        var assignment = await db.ComplianceDailyLimitSubjectAssignments.IgnoreQueryFilters().AsNoTracking()
-            .SingleOrDefaultAsync(x => x.SubjectType == type && x.SubjectId == subjectId, ct);
-        if (assignment is null || assignment.IsDeleted || !assignment.IsActive || assignment.CustomerType != customerType ||
-            assignment.TenantBusinessProfileId != tenant || assignment.AssignedAtUtc is null || assignment.AssignedAtUtc > now ||
-            assignment.AssignedByUserId is null || assignment.AssignedByUserId == Guid.Empty ||
-            string.IsNullOrWhiteSpace(assignment.AssignmentReason) || string.IsNullOrWhiteSpace(assignment.EvidenceReference))
-            return State(review ? "ReviewRequired" : "ConfigurationPending", "Your daily-limit assignment needs a compliance review. Contact support before sending.");
+        ComplianceDailyLimitResolvedSubject subjectPolicy;
+        try { subjectPolicy = await ComplianceDailyLimitSubjectResolver.ResolveAsync(db, new(type, subjectId, tenant), false, ct); }
+        catch (ComplianceLimitExceededException)
+        { return State(review ? "ReviewRequired" : "ConfigurationPending", "Complete your profile country and the global jurisdiction policy. Your daily limit is selected automatically."); }
+        if (subjectPolicy.CustomerType != customerType)
+            return State("ReviewRequired", "Your customer classification needs review. Contact support.");
+        var exclusion = await ComplianceDailyLimitExclusionPolicy.ActiveAsync(db, new(type, subjectId, tenant), false, ct);
         var jurisdiction = await db.ComplianceJurisdictions.IgnoreQueryFilters().AsNoTracking()
-            .SingleOrDefaultAsync(x => x.Id == assignment.JurisdictionId, ct);
+            .SingleOrDefaultAsync(x => x.Id == subjectPolicy.JurisdictionId, ct);
         if (jurisdiction is null || jurisdiction.IsDeleted || !jurisdiction.IsActive)
             return State("ConfigurationPending", "Your daily-limit jurisdiction is not ready. Contact support.");
         var open = await db.ComplianceDailyLimitUsages.IgnoreQueryFilters().AsNoTracking().Where(x =>
@@ -57,12 +58,12 @@ public sealed class CustomerDailyBudgetService(AppDbContext db, IBusinessAccessS
         var usage = open.SingleOrDefault();
         var policy = usage is null
             ? await db.ComplianceDailyLimitPolicyVersions.IgnoreQueryFilters().AsNoTracking().Where(x =>
-                x.JurisdictionId == assignment.JurisdictionId && x.CustomerType == customerType && !x.IsDeleted &&
+                x.JurisdictionId == subjectPolicy.JurisdictionId && x.CustomerType == customerType && !x.IsDeleted &&
                 x.Status == ComplianceDailyLimitPolicyStatus.Published && x.EffectiveFromUtc <= now)
                 .OrderByDescending(x => x.EffectiveFromUtc).FirstOrDefaultAsync(ct)
             : await db.ComplianceDailyLimitPolicyVersions.IgnoreQueryFilters().AsNoTracking().SingleOrDefaultAsync(x => x.Id == usage.OpeningPolicyVersionId, ct);
         if (policy is null) return State("ConfigurationPending", "Your daily-limit policy is not configured. Contact support.");
-        if (policy.IsDeleted || policy.JurisdictionId != assignment.JurisdictionId || policy.CustomerType != customerType ||
+        if (policy.IsDeleted || policy.JurisdictionId != subjectPolicy.JurisdictionId || policy.CustomerType != customerType ||
             policy.PublishedAtUtc is null || policy.PublishedByUserId is null || policy.TimeZoneId != jurisdiction.TimeZoneId ||
             policy.Status is not (ComplianceDailyLimitPolicyStatus.Published or ComplianceDailyLimitPolicyStatus.Retired))
             return State("ReviewRequired", "Your recorded daily policy needs review. Contact support.");
@@ -71,7 +72,7 @@ public sealed class CustomerDailyBudgetService(AppDbContext db, IBusinessAccessS
         catch (Exception ex) when (ex is ArgumentException or TimeZoneNotFoundException or InvalidOperationException)
         { return State("ReviewRequired", "Your jurisdiction day needs review. Contact support."); }
         if (usage is not null && (usage.IsDeleted || usage.TenantBusinessProfileId != tenant || usage.CustomerType != customerType ||
-            usage.JurisdictionId != assignment.JurisdictionId || usage.ReferenceCurrencyCode != policy.ReferenceCurrencyCode ||
+            usage.JurisdictionId != subjectPolicy.JurisdictionId || usage.ReferenceCurrencyCode != policy.ReferenceCurrencyCode ||
             usage.TimeZoneId != policy.TimeZoneId || usage.UsageDate != window.UsageDate ||
             usage.WindowStartUtc != window.WindowStartUtc || usage.WindowEndUtc != window.WindowEndUtc))
             return State("ReviewRequired", "Your frozen usage needs reconciliation. Contact support.");
@@ -86,11 +87,12 @@ public sealed class CustomerDailyBudgetService(AppDbContext db, IBusinessAccessS
         try { remaining = ComplianceDailyLimitMath.Remaining(policy.DailyLimit, consumed, reserved); }
         catch (Exception ex) when (ex is InvalidOperationException or OverflowException or ArgumentException)
         { return State("ReviewRequired", "Your daily totals need review. Contact support."); }
-        return new(true, review ? "ReviewRequired" : "Available", review ? "A payment outcome needs review. Contact support before sending." :
+        return new(true, review ? "ReviewRequired" : exclusion is not null ? "Excluded" : "Available", review ? "A payment outcome needs review. Contact support before sending." :
+            exclusion is not null ? "Excluded from the daily amount cap. Verification, balance and other payment controls still apply." :
             "Shared across applicable currencies and channels. Verification and payment eligibility still apply.", now,
-            ComplianceDailyLimitCalendar.TimeZoneDataVersion, scope, policy.ReferenceCurrencyCode, AdminDailyLimitRules.Money(policy.DailyLimit),
-            AdminDailyLimitRules.Money(consumed), AdminDailyLimitRules.Money(reserved), AdminDailyLimitRules.Money(remaining),
-            window.UsageDate, window.TimeZoneId, window.WindowStartUtc, window.WindowEndUtc, policy.Version);
+            ComplianceDailyLimitCalendar.TimeZoneDataVersion, scope, policy.ReferenceCurrencyCode, exclusion is null ? AdminDailyLimitRules.Money(policy.DailyLimit) : null,
+            AdminDailyLimitRules.Money(consumed), AdminDailyLimitRules.Money(reserved), exclusion is null ? AdminDailyLimitRules.Money(remaining) : null,
+            window.UsageDate, window.TimeZoneId, window.WindowStartUtc, window.WindowEndUtc, policy.Version) { IsExcluded = exclusion is not null };
     }
     private static void Actor(Guid id) { if (id == Guid.Empty) throw new UnauthorizedAccessException("Sign in to view your daily budget."); }
 }

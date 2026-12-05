@@ -1964,6 +1964,73 @@ namespace KorridorX.Migrations
                     b.ToTable("ComplianceChecks");
                 });
 
+            modelBuilder.Entity("KorridorX.Models.Compliance.ComplianceDailyLimitExclusion", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("DeletedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("DeletedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<bool>("IsActive")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(false);
+
+                    b.Property<bool>("IsDeleted")
+                        .HasColumnType("boolean");
+
+                    b.Property<DateTime?>("LastUpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("LastUpdatedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<long>("Revision")
+                        .IsConcurrencyToken()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasDefaultValue(1L);
+
+                    b.Property<Guid>("SubjectId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("SubjectType")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid?>("TenantBusinessProfileId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TenantBusinessProfileId");
+
+                    b.HasIndex("IsActive", "CreatedAt");
+
+                    b.HasIndex("SubjectType", "SubjectId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_DailyLimitExclusions_Subject");
+
+                    b.ToTable("ComplianceDailyLimitExclusions", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_DailyLimitExclusions_Actor", "NOT \"IsActive\" OR (\"CreatedByUserId\" IS NOT NULL AND \"CreatedByUserId\" <> '00000000-0000-0000-0000-000000000000'::uuid)");
+
+                            t.HasCheckConstraint("CK_DailyLimitExclusions_Revision", "\"Revision\" >= 1");
+
+                            t.HasCheckConstraint("CK_DailyLimitExclusions_Subject", "\"SubjectId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND ((\"SubjectType\" = 1 AND \"TenantBusinessProfileId\" IS NULL) OR (\"SubjectType\" = 2 AND \"TenantBusinessProfileId\" IS NOT NULL AND \"TenantBusinessProfileId\" = \"SubjectId\") OR (\"SubjectType\" = 3 AND \"TenantBusinessProfileId\" IS NOT NULL AND \"TenantBusinessProfileId\" <> '00000000-0000-0000-0000-000000000000'::uuid))");
+                        });
+                });
+
             modelBuilder.Entity("KorridorX.Models.Compliance.ComplianceDailyLimitPolicyVersion", b =>
                 {
                     b.Property<Guid>("Id")
@@ -2093,6 +2160,12 @@ namespace KorridorX.Migrations
                     b.Property<Guid?>("DeletedByUserId")
                         .HasColumnType("uuid");
 
+                    b.Property<Guid?>("ExclusionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<long?>("ExclusionRevision")
+                        .HasColumnType("bigint");
+
                     b.Property<DateTime?>("FxObservedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -2185,6 +2258,8 @@ namespace KorridorX.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("ExclusionId");
+
                     b.HasIndex("FxRateObservationId");
 
                     b.HasIndex("PolicyVersionId");
@@ -2212,6 +2287,8 @@ namespace KorridorX.Migrations
                     b.ToTable("ComplianceDailyLimitReservations", null, t =>
                         {
                             t.HasCheckConstraint("CK_DailyLimitReservations_Amounts", "\"SourcePrincipal\" > 0 AND \"ReferenceAmount\" > 0 AND \"FxRate\" > 0 AND \"AttemptNumber\" >= 1 AND \"Revision\" >= 1");
+
+                            t.HasCheckConstraint("CK_DailyLimitReservations_Exclusion", "(\"ExclusionId\" IS NULL AND \"ExclusionRevision\" IS NULL) OR (\"ExclusionId\" IS NOT NULL AND \"ExclusionRevision\" IS NOT NULL AND \"ExclusionRevision\" >= 1)");
 
                             t.HasCheckConstraint("CK_DailyLimitReservations_LateConsumption", "\"LateConsumedAtUtc\" IS NULL OR (\"Status\" = 3 AND \"ReleasedAtUtc\" IS NOT NULL AND \"LateConsumedAtUtc\" >= \"ReleasedAtUtc\")");
 
@@ -13436,6 +13513,14 @@ namespace KorridorX.Migrations
                     b.Navigation("Transfer");
                 });
 
+            modelBuilder.Entity("KorridorX.Models.Compliance.ComplianceDailyLimitExclusion", b =>
+                {
+                    b.HasOne("KorridorX.Models.Customers.BusinessProfile", null)
+                        .WithMany()
+                        .HasForeignKey("TenantBusinessProfileId")
+                        .OnDelete(DeleteBehavior.Restrict);
+                });
+
             modelBuilder.Entity("KorridorX.Models.Compliance.ComplianceDailyLimitPolicyVersion", b =>
                 {
                     b.HasOne("KorridorX.Models.Compliance.ComplianceJurisdiction", null)
@@ -13453,6 +13538,11 @@ namespace KorridorX.Migrations
 
             modelBuilder.Entity("KorridorX.Models.Compliance.ComplianceDailyLimitReservation", b =>
                 {
+                    b.HasOne("KorridorX.Models.Compliance.ComplianceDailyLimitExclusion", null)
+                        .WithMany()
+                        .HasForeignKey("ExclusionId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.HasOne("KorridorX.Models.Fx.FxRateObservation", null)
                         .WithMany()
                         .HasForeignKey("FxRateObservationId")

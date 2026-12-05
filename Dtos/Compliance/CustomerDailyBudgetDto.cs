@@ -4,4 +4,7 @@ public sealed record CustomerDailyBudgetDto(bool EnforcementEnabled, string Stat
     DateTime ServerUtc, string TimeZoneDataVersion, string Scope, string? ReferenceCurrencyCode = null,
     string? DailyLimit = null, string? ConsumedAmount = null, string? ReservedAmount = null,
     string? RemainingAmount = null, DateOnly? UsageDate = null, string? TimeZoneId = null,
-    DateTime? WindowStartUtc = null, DateTime? ResetAtUtc = null, int? PolicyVersion = null);
+    DateTime? WindowStartUtc = null, DateTime? ResetAtUtc = null, int? PolicyVersion = null)
+{
+    public bool IsExcluded { get; init; }
+}

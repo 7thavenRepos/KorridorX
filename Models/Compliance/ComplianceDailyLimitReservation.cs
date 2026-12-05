@@ -23,6 +23,8 @@ public sealed class ComplianceDailyLimitReservation : AuditableEntity
     public string FxRateSource { get; set; } = "";
 
     public DateTime AcceptedAtUtc { get; set; }
+    public Guid? ExclusionId { get; set; }
+    public long? ExclusionRevision { get; set; }
     public ComplianceDailyLimitReservationStatus Status { get; set; } = ComplianceDailyLimitReservationStatus.Reserved;
     public DateTime? ConsumedAtUtc { get; set; }
     public DateTime? ReleasedAtUtc { get; set; }

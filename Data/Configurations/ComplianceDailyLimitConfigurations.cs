@@ -109,6 +109,7 @@ public sealed class ComplianceDailyLimitReservationConfiguration : IEntityTypeCo
     {
         b.ToTable("ComplianceDailyLimitReservations", t =>
         {
+            t.HasCheckConstraint("CK_DailyLimitReservations_Exclusion", "(\"ExclusionId\" IS NULL AND \"ExclusionRevision\" IS NULL) OR (\"ExclusionId\" IS NOT NULL AND \"ExclusionRevision\" IS NOT NULL AND \"ExclusionRevision\" >= 1)");
             t.HasCheckConstraint("CK_DailyLimitReservations_Amounts", "\"SourcePrincipal\" > 0 AND \"ReferenceAmount\" > 0 AND \"FxRate\" > 0 AND \"AttemptNumber\" >= 1 AND \"Revision\" >= 1");
             t.HasCheckConstraint("CK_DailyLimitReservations_Operation", "\"OperationType\" IN (1, 2, 3, 4) AND \"OperationId\" <> '00000000-0000-0000-0000-000000000000'::uuid");
             t.HasCheckConstraint("CK_DailyLimitReservations_Valuation", "(\"SourceCurrencyCode\" = \"ReferenceCurrencyCode\" AND \"FxRate\" = 1 AND \"ReferenceAmount\" = \"SourcePrincipal\" AND \"FxRateObservationId\" IS NULL AND \"FxObservedAtUtc\" IS NULL) OR (\"SourceCurrencyCode\" <> \"ReferenceCurrencyCode\" AND \"FxRateObservationId\" IS NOT NULL AND \"FxObservedAtUtc\" IS NOT NULL AND \"FxObservedAtUtc\" <= \"AcceptedAtUtc\")");
@@ -130,6 +131,9 @@ public sealed class ComplianceDailyLimitReservationConfiguration : IEntityTypeCo
             .HasFilter("\"RequiresOperationalReview\" = TRUE")
             .HasDatabaseName("IX_DailyLimitReservations_OperationalReview");
         b.HasOne<ComplianceDailyLimitUsage>().WithMany().HasForeignKey(x => x.UsageId).OnDelete(DeleteBehavior.Restrict);
+        b.HasOne<ComplianceDailyLimitExclusion>().WithMany().HasForeignKey(x => x.ExclusionId).OnDelete(DeleteBehavior.Restrict);
+        b.Property(x => x.ExclusionId).Metadata.SetAfterSaveBehavior(PropertySaveBehavior.Throw);
+        b.Property(x => x.ExclusionRevision).Metadata.SetAfterSaveBehavior(PropertySaveBehavior.Throw);
         b.HasOne<ComplianceDailyLimitPolicyVersion>().WithMany().HasForeignKey(x => x.PolicyVersionId).OnDelete(DeleteBehavior.Restrict);
         b.HasOne<FxRateObservation>().WithMany().HasForeignKey(x => x.FxRateObservationId).OnDelete(DeleteBehavior.Restrict);
         b.HasOne<Asset>().WithMany().HasForeignKey(x => x.SourceCurrencyCode).OnDelete(DeleteBehavior.Restrict);

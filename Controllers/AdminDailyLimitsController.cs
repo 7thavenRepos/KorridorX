@@ -53,18 +53,31 @@ public sealed class AdminDailyLimitsController(IAdminDailyLimitService service) 
     [HttpGet("subjects")]
     public async Task<IActionResult> Subjects([FromQuery] ComplianceDailyLimitSubjectType type, [FromQuery] string? search, CancellationToken ct) =>
         Ok(ApiResponses.Ok(await service.SearchSubjectsAsync(type, search, ct), "Financial subjects retrieved."));
-    [HttpGet("assignments")]
-    public async Task<IActionResult> Assignments([FromQuery] int page = 1, [FromQuery] int pageSize = 20, CancellationToken ct = default)
+    [HttpGet("exclusions/customers")]
+    public async Task<IActionResult> ExclusionCustomers([FromQuery] string email, CancellationToken ct) =>
+        Ok(ApiResponses.Ok(await service.SearchExclusionCustomersAsync(email, ct), "Exclusion customer matches retrieved."));
+    [HttpGet("exclusions")]
+    public async Task<IActionResult> Exclusions([FromQuery] bool activeOnly = true, [FromQuery] int page = 1, [FromQuery] int pageSize = 20, CancellationToken ct = default)
     {
-        var result = await service.GetAssignmentsAsync(page, pageSize, ct);
-        return Ok(ApiResponses.OkPaged(result.Items, result.Meta, "Subject assignments retrieved."));
+        var rows = await service.GetExclusionsAsync(activeOnly, page, pageSize, ct);
+        return Ok(ApiResponses.OkPaged(rows.Items, rows.Meta, "Daily amount-cap exclusions retrieved."));
     }
+    [HttpPost("exclusions")]
+    public async Task<IActionResult> AddExclusion([FromBody] AddDailyLimitExclusionRequest request, CancellationToken ct) =>
+        Ok(ApiResponses.Ok(await service.AddExclusionAsync(Actor(), request, ct), "Daily amount-cap exclusion saved."));
+    [HttpPost("exclusions/{id:guid}/remove")]
+    public async Task<IActionResult> RemoveExclusion(Guid id, [FromBody] RemoveDailyLimitExclusionRequest request, CancellationToken ct) =>
+        Ok(ApiResponses.Ok(await service.RemoveExclusionAsync(Actor(), id, request, ct), "Daily amount-cap exclusion removed. Recorded spending is preserved."));
+    [HttpGet("assignments")]
+    public IActionResult Assignments() => ManualAssignmentsRetired();
     [HttpGet("subjects/{type}/{subjectId:guid}/assignment")]
-    public async Task<IActionResult> SubjectAssignment(ComplianceDailyLimitSubjectType type, Guid subjectId, CancellationToken ct) =>
-        Ok(ApiResponses.Ok(await service.GetSubjectAssignmentAsync(type, subjectId, ct), "Subject assignment retrieved."));
+    public IActionResult SubjectAssignment(ComplianceDailyLimitSubjectType type, Guid subjectId) => ManualAssignmentsRetired();
     [HttpPost("assignments")]
-    public async Task<IActionResult> Assign([FromBody] SaveDailyAssignmentRequest request, CancellationToken ct) =>
-        Ok(ApiResponses.Ok(await service.SaveAssignmentAsync(Actor(), request, ct), "Reviewed subject assignment saved."));
+    public IActionResult Assign() => ManualAssignmentsRetired();
+    private IActionResult ManualAssignmentsRetired() => StatusCode(410, new {
+        success = false,
+        message = "Manual daily-limit assignments are retired. Policies apply automatically from the customer's stored country and customer type. Use policies for configuration and usage for inspection."
+    });
     [HttpGet("subjects/{type}/{subjectId:guid}/usage")]
     public async Task<IActionResult> Usage(ComplianceDailyLimitSubjectType type, Guid subjectId,
         [FromQuery] int page = 1, [FromQuery] int pageSize = 20, CancellationToken ct = default)

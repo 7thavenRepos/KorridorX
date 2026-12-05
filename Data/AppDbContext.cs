@@ -132,6 +132,7 @@ public class AppDbContext : IdentityDbContext<ApplicationUser, IdentityRole<Guid
     public DbSet<ComplianceDailyLimitPolicyVersion> ComplianceDailyLimitPolicyVersions => Set<ComplianceDailyLimitPolicyVersion>();
     public DbSet<ComplianceDailyLimitUsage> ComplianceDailyLimitUsages => Set<ComplianceDailyLimitUsage>();
     public DbSet<ComplianceDailyLimitReservation> ComplianceDailyLimitReservations => Set<ComplianceDailyLimitReservation>();
+    public DbSet<ComplianceDailyLimitExclusion> ComplianceDailyLimitExclusions => Set<ComplianceDailyLimitExclusion>();
     public DbSet<OutboundFundsRestriction> OutboundFundsRestrictions => Set<OutboundFundsRestriction>();
     public DbSet<ComplianceCheck> ComplianceChecks => Set<ComplianceCheck>();
     public DbSet<AmlFlag> AmlFlags => Set<AmlFlag>();

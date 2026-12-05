@@ -14,7 +14,7 @@ using NodaTime;
 
 namespace KorridorX.Services.Compliance;
 
-public sealed class AdminDailyLimitService(AppDbContext db, IAuditService audit,
+public sealed partial class AdminDailyLimitService(AppDbContext db, IAuditService audit,
     IOptions<ComplianceDailyLimitOptions> options, TimeProvider clock) : IAdminDailyLimitService
 {
     private DateTime Now => clock.GetUtcNow().UtcDateTime;
@@ -31,7 +31,6 @@ public sealed class AdminDailyLimitService(AppDbContext db, IAuditService audit,
         await db.ComplianceJurisdictions.AsNoTracking().Where(x => !x.IsDeleted).OrderBy(x => x.Name)
             .Select(x => new AdminJurisdictionDto(x.Id, x.Code, x.Name, x.CountryCode, x.TimeZoneId, x.IsActive, x.Revision,
                 db.ComplianceDailyLimitPolicyVersions.IgnoreQueryFilters().Any(p => p.JurisdictionId == x.Id && p.PublishedAtUtc != null) ||
-                db.ComplianceDailyLimitSubjectAssignments.IgnoreQueryFilters().Any(a => a.JurisdictionId == x.Id) ||
                 db.ComplianceDailyLimitUsages.IgnoreQueryFilters().Any(u => u.JurisdictionId == x.Id)))
             .ToListAsync(ct);
 
@@ -47,6 +46,7 @@ public sealed class AdminDailyLimitService(AppDbContext db, IAuditService audit,
         var zone = AdminDailyLimitRules.Text(request.TimeZoneId, 100, "Timezone");
         _ = AdminDailyLimitRules.Midnight(DateOnly.FromDateTime(Now), zone);
         await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await LockAsync("ComplianceDailyLimit:Country:" + country, ct);
         var lockKey = "ComplianceDailyLimit:JurisdictionCode:" + code;
         await LockAsync(lockKey, ct);
         ComplianceJurisdiction row;
@@ -66,9 +66,12 @@ public sealed class AdminDailyLimitService(AppDbContext db, IAuditService audit,
         if (!await db.Countries.FromSqlInterpolated($"SELECT * FROM \"Countries\" WHERE \"Code\"={country} FOR SHARE")
                 .AsNoTracking().AnyAsync(x => x.IsSupported, ct))
             throw new InvalidOperationException("Choose a supported country from master data.");
+        if (request.IsActive && await db.ComplianceJurisdictions.IgnoreQueryFilters().AnyAsync(x =>
+                x.Id != row.Id && x.CountryCode == country && x.IsActive && !x.IsDeleted, ct))
+            throw new InvalidOperationException("Only one active jurisdiction can be configured for a country.");
         var locked = id.HasValue && await JurisdictionIdentityLockedAsync(row.Id, ct);
         if (locked && (row.Code != code || row.CountryCode != country || row.TimeZoneId != zone))
-            throw new InvalidOperationException("The code, country and timezone are fixed once this jurisdiction is assigned or published.");
+            throw new InvalidOperationException("The code, country and timezone are fixed after publication or recorded usage.");
         if (await db.ComplianceJurisdictions.IgnoreQueryFilters().AnyAsync(x => x.Code == code && x.Id != row.Id, ct))
             throw new InvalidOperationException("This jurisdiction code already exists, including retained history.");
         var before = id.HasValue ? new { row.Code, row.Name, row.CountryCode, row.TimeZoneId, row.IsActive, row.Revision } : null;
@@ -203,81 +206,6 @@ public sealed class AdminDailyLimitService(AppDbContext db, IAuditService audit,
                 x.CountryCode, null)).ToListAsync(ct);
     }
 
-    public async Task<PagedResult<AdminDailyAssignmentDto>> GetAssignmentsAsync(int page, int pageSize, CancellationToken ct = default)
-    {
-        Page(page);
-        return await (from a in db.ComplianceDailyLimitSubjectAssignments.AsNoTracking()
-                      join j in db.ComplianceJurisdictions.AsNoTracking() on a.JurisdictionId equals j.Id
-                      where !a.IsDeleted orderby a.AssignedAtUtc descending, a.Id
-                      select new AdminDailyAssignmentDto(a.Id, a.SubjectType, a.SubjectId, a.TenantBusinessProfileId,
-                          a.CustomerType, a.JurisdictionId, j.Name, a.IsActive, a.Revision, a.AssignmentReason,
-                          a.EvidenceReference, a.AssignedAtUtc, a.AssignedByUserId)).PaginateAsync(page, pageSize, ct);
-    }
-
-    public async Task<IReadOnlyList<AdminDailyAssignmentDto>> GetSubjectAssignmentAsync(ComplianceDailyLimitSubjectType type,
-        Guid subjectId, CancellationToken ct = default)
-    {
-        AdminDailyLimitRules.Subject(type, subjectId);
-        return await (from a in db.ComplianceDailyLimitSubjectAssignments.AsNoTracking()
-                      join j in db.ComplianceJurisdictions.AsNoTracking() on a.JurisdictionId equals j.Id
-                      where !a.IsDeleted && a.SubjectType == type && a.SubjectId == subjectId
-                      select new AdminDailyAssignmentDto(a.Id, a.SubjectType, a.SubjectId, a.TenantBusinessProfileId,
-                          a.CustomerType, a.JurisdictionId, j.Name, a.IsActive, a.Revision, a.AssignmentReason,
-                          a.EvidenceReference, a.AssignedAtUtc, a.AssignedByUserId)).ToListAsync(ct);
-    }
-
-    public async Task<AdminDailyAssignmentDto> SaveAssignmentAsync(Guid actorId, SaveDailyAssignmentRequest request, CancellationToken ct = default)
-    {
-        Actor(actorId); AdminDailyLimitRules.Subject(request.SubjectType, request.SubjectId);
-        AdminDailyLimitRules.CustomerType(request.CustomerType);
-        var reason = AdminDailyLimitRules.Text(request.Reason, 1000, "Reason");
-        var evidence = AdminDailyLimitRules.Text(request.EvidenceReference, 200, "Evidence reference");
-        await using var tx = await db.Database.BeginTransactionAsync(ct);
-        await SubjectLockAsync(request.SubjectType, request.SubjectId, ct);
-        var subject = await SubjectAsync(request.SubjectType, request.SubjectId, ct);
-        if (subject.KnownCustomerType.HasValue && subject.KnownCustomerType != request.CustomerType)
-            throw new InvalidOperationException("The classification does not match the persisted financial subject.");
-        var row = await db.ComplianceDailyLimitSubjectAssignments.FromSqlInterpolated(
-            $"SELECT * FROM \"ComplianceDailyLimitSubjectAssignments\" WHERE \"SubjectType\"={(int)request.SubjectType} AND \"SubjectId\"={request.SubjectId} FOR UPDATE")
-            .IgnoreQueryFilters().SingleOrDefaultAsync(ct);
-        if (row is not null)
-        {
-            await db.Entry(row).ReloadAsync(ct);
-            AdminDailyLimitRules.Revision(request.ExpectedRevision, row.Revision);
-            if (row.IsDeleted || row.TenantBusinessProfileId != subject.TenantBusinessProfileId)
-                throw new InvalidOperationException("Retained or changed subject relationships require reconciliation.");
-            if ((row.JurisdictionId != request.JurisdictionId || row.CustomerType != request.CustomerType) &&
-                await db.ComplianceDailyLimitUsages.IgnoreQueryFilters().AnyAsync(x => x.SubjectType == request.SubjectType && x.SubjectId == request.SubjectId, ct))
-                throw new InvalidOperationException("A subject with usage history cannot change jurisdiction or classification through this form.");
-        }
-        else
-        {
-            if (request.ExpectedRevision != 0) throw new DbUpdateConcurrencyException("Refresh this subject's assignment before saving.");
-            if (await db.ComplianceDailyLimitUsages.IgnoreQueryFilters().AnyAsync(x => x.SubjectType == request.SubjectType && x.SubjectId == request.SubjectId, ct))
-                throw new InvalidOperationException("This subject has usage without an assignment. Reconcile its retained history before assigning it.");
-        }
-        var jurisdiction = await db.ComplianceJurisdictions.FromSqlInterpolated(
-            $"SELECT * FROM \"ComplianceJurisdictions\" WHERE \"Id\"={request.JurisdictionId} FOR SHARE")
-            .AsNoTracking().SingleOrDefaultAsync(x => !x.IsDeleted, ct)
-            ?? throw new InvalidOperationException("Jurisdiction not found.");
-        if (request.IsActive && !jurisdiction.IsActive) throw new InvalidOperationException("An active assignment requires an active jurisdiction.");
-        var before = row is null ? null : new { row.CustomerType, row.JurisdictionId, row.IsActive, row.Revision, row.EvidenceReference };
-        var created = row is null;
-        row ??= new() { SubjectType = subject.SubjectType, SubjectId = subject.SubjectId,
-            TenantBusinessProfileId = subject.TenantBusinessProfileId, CreatedByUserId = actorId };
-        row.CustomerType = request.CustomerType; row.JurisdictionId = jurisdiction.Id; row.IsActive = request.IsActive;
-        row.AssignedByUserId = actorId; row.AssignedAtUtc = Now; row.AssignmentReason = reason; row.EvidenceReference = evidence;
-        row.LastUpdatedAt = Now; row.LastUpdatedByUserId = actorId;
-        if (created) db.ComplianceDailyLimitSubjectAssignments.Add(row); else row.Revision++;
-        Stage(actorId, "DAILY_LIMIT_SUBJECT_ASSIGNED", nameof(ComplianceDailyLimitSubjectAssignment), row.Id,
-            before, new { row.SubjectType, row.SubjectId, row.TenantBusinessProfileId, row.CustomerType,
-                row.JurisdictionId, row.IsActive, row.Revision }, new { Reason = reason, EvidenceReference = evidence });
-        await db.SaveChangesAsync(ct); await tx.CommitAsync(ct);
-        return new(row.Id, row.SubjectType, row.SubjectId, row.TenantBusinessProfileId, row.CustomerType,
-            row.JurisdictionId, jurisdiction.Name, row.IsActive, row.Revision, row.AssignmentReason,
-            row.EvidenceReference, row.AssignedAtUtc, row.AssignedByUserId);
-    }
-
     public async Task<PagedResult<AdminDailyUsageDto>> GetUsageAsync(ComplianceDailyLimitSubjectType type, Guid subjectId,
         int page, int pageSize, CancellationToken ct = default)
     {
@@ -390,21 +318,6 @@ public sealed class AdminDailyLimitService(AppDbContext db, IAuditService audit,
             r.OperationalReviewResolvedAtUtc, r.OperationalReviewResolvedByUserId, r.OperationalReviewResolutionReason);
     }
 
-    private async Task<DailyLimitSubjectOption> SubjectAsync(ComplianceDailyLimitSubjectType type, Guid id, CancellationToken ct)
-    {
-        if (type == ComplianceDailyLimitSubjectType.CustomerProfile)
-            return await db.CustomerProfiles.AsNoTracking().Where(x => x.Id == id && !x.IsDeleted && x.CustomerType == CustomerType.Individual)
-                .Select(x => new DailyLimitSubjectOption(type, x.Id, null, x.FirstName + " " + x.LastName, x.CountryCode, CustomerType.Individual))
-                .SingleOrDefaultAsync(ct) ?? throw new InvalidOperationException("Individual profile not found.");
-        if (type == ComplianceDailyLimitSubjectType.BusinessProfile)
-            return await db.BusinessProfiles.AsNoTracking().Where(x => x.Id == id && !x.IsDeleted)
-                .Select(x => new DailyLimitSubjectOption(type, x.Id, x.Id, x.BusinessName, x.CountryCode, CustomerType.Business))
-                .SingleOrDefaultAsync(ct) ?? throw new InvalidOperationException("Company profile not found.");
-        return await db.BusinessCustomers.AsNoTracking().Where(x => x.Id == id && !x.IsDeleted && db.BusinessProfiles.Any(b => b.Id == x.BusinessProfileId && !b.IsDeleted))
-            .Select(x => new DailyLimitSubjectOption(type, x.Id, x.BusinessProfileId, x.DisplayName, x.CountryCode, null))
-            .SingleOrDefaultAsync(ct) ?? throw new InvalidOperationException("Embedded customer not found.");
-    }
-
     private async Task<ComplianceJurisdiction> JurisdictionForUpdateAsync(Guid id, CancellationToken ct)
     {
         if (id == Guid.Empty) throw new InvalidOperationException("Choose a jurisdiction.");
@@ -416,7 +329,6 @@ public sealed class AdminDailyLimitService(AppDbContext db, IAuditService audit,
     private async Task<bool> JurisdictionIdentityLockedAsync(Guid id, CancellationToken ct)
     {
         if (await db.ComplianceDailyLimitPolicyVersions.IgnoreQueryFilters().AnyAsync(x => x.JurisdictionId == id && x.PublishedAtUtc != null, ct)) return true;
-        if (await db.ComplianceDailyLimitSubjectAssignments.IgnoreQueryFilters().AnyAsync(x => x.JurisdictionId == id, ct)) return true;
         return await db.ComplianceDailyLimitUsages.IgnoreQueryFilters().AnyAsync(x => x.JurisdictionId == id, ct);
     }
     private Task SubjectLockAsync(ComplianceDailyLimitSubjectType type, Guid id, CancellationToken ct) =>

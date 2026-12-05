@@ -44,8 +44,8 @@ public sealed class ComplianceDailyLimitService(
         if (db.Database.CurrentTransaction is not null) throw Invalid("DAILY_LIMIT_PREPARATION_REQUIRES_NO_TRANSACTION");
         ValidateInput(subject, type, operationId, currency, principal);
         await FiatAsync(currency, ct);
-        var assignment = await AssignmentAsync(subject, false, ct);
-        await EligibleAsync(subject, assignment, ct);
+        var subjectPolicy = await ResolveSubjectAsync(subject, false, ct);
+        await EligibleAsync(subject, subjectPolicy, ct);
         await NoReviewAsync(subject, ct);
         var history = await OperationHistoryAsync(type, operationId, ct);
         if (history.Count > 0)
@@ -55,23 +55,24 @@ public sealed class ComplianceDailyLimitService(
             if (active is not null)
             {
                 var usage = await UsageAsync(active.UsageId, ct);
-                await AssignedUsageAsync(usage, subject, assignment, false, ct);
+                await ValidateRecordedUsageAsync(usage, subject, subjectPolicy, false, ct);
                 var policy = await PolicyAsync(active.PolicyVersionId, false, ct);
-                return new(subject, type, operationId, currency, principal, assignment.Id, assignment.Revision,
-                    policy.Id, policy.Revision, Window(usage), Valuation(active), active.Id);
+                return new(subject, type, operationId, currency, principal, subjectPolicy.JurisdictionId, subjectPolicy.JurisdictionRevision,
+                    policy.Id, policy.Revision, Window(usage), Valuation(active), active.Id, null, active.ExclusionId, active.ExclusionRevision);
             }
         }
         else if (releasedId.HasValue) throw Invalid("DAILY_LIMIT_RELEASED_ATTEMPT_NOT_FOUND");
 
-        var context = await ContextAsync(subject, assignment, Now(), false, ct);
+        var exclusion = await ComplianceDailyLimitExclusionPolicy.ActiveAsync(db, subject, false, ct);
+        var context = await ContextAsync(subject, subjectPolicy, Now(), false, ct);
         var valuation = await valuations.GetAsync(currency, context.Policy.ReferenceCurrencyCode, Now(), ct);
         var now = Now();
         await valuations.ValidateAsync(valuation, now, ct);
         ValidateValuation(valuation, currency, context.Policy.ReferenceCurrencyCode, principal, now);
         if (now < context.Window.WindowStartUtc || now >= context.Window.WindowEndUtc)
             throw Invalid("DAILY_LIMIT_DAY_CHANGED_RETRY");
-        return new(subject, type, operationId, currency, principal, assignment.Id, assignment.Revision,
-            context.Policy.Id, context.Policy.Revision, context.Window, valuation, null, releasedId);
+        return new(subject, type, operationId, currency, principal, subjectPolicy.JurisdictionId, subjectPolicy.JurisdictionRevision,
+            context.Policy.Id, context.Policy.Revision, context.Window, valuation, null, releasedId, exclusion?.Id, exclusion?.Revision);
     }
 
     public async Task<ComplianceDailyLimitReservationReceipt?> ReserveAsync(ComplianceDailyLimitPreparation? preparation,
@@ -84,11 +85,11 @@ public sealed class ComplianceDailyLimitService(
         ValidateInput(p.Subject, p.OperationType, p.OperationId, p.SourceCurrencyCode, p.SourcePrincipal);
         await SubjectLockAsync(p.Subject, ct);
         await OperationLockAsync(p.OperationType, p.OperationId, ct);
-        var assignment = await AssignmentAsync(p.Subject, true, ct);
+        var subjectPolicy = await ResolveSubjectAsync(p.Subject, true, ct);
         await FiatAsync(p.SourceCurrencyCode, ct);
-        if (assignment.Id != p.AssignmentId || assignment.Revision != p.AssignmentRevision)
-            throw Invalid("DAILY_LIMIT_ASSIGNMENT_CHANGED_RETRY");
-        await EligibleAsync(p.Subject, assignment, ct);
+        if (subjectPolicy.JurisdictionId != p.JurisdictionId || subjectPolicy.JurisdictionRevision != p.JurisdictionRevision)
+            throw Invalid("DAILY_LIMIT_PROFILE_OR_JURISDICTION_CHANGED_RETRY");
+        await EligibleAsync(p.Subject, subjectPolicy, ct);
         await NoReviewAsync(p.Subject, ct);
         var history = await OperationHistoryAsync(p.OperationType, p.OperationId, ct);
         if (history.Count > 0)
@@ -100,7 +101,7 @@ public sealed class ComplianceDailyLimitService(
             {
                 if (p.ExistingReservationId != active.Id) throw Invalid("DAILY_LIMIT_OPERATION_CHANGED_RETRY");
                 var existingUsage = await UsageAsync(active.UsageId, ct);
-                await AssignedUsageAsync(existingUsage, p.Subject, assignment, true, ct);
+                await ValidateRecordedUsageAsync(existingUsage, p.Subject, subjectPolicy, true, ct);
                 return Receipt(active, existingUsage);
             }
         }
@@ -108,8 +109,12 @@ public sealed class ComplianceDailyLimitService(
             throw Invalid("DAILY_LIMIT_OPERATION_CHANGED_RETRY");
         if (p.ExistingReservationId.HasValue) throw Invalid("DAILY_LIMIT_RELEASED_OPERATION_REQUIRES_EXPLICIT_RETRY");
 
+        var exclusion = await ComplianceDailyLimitExclusionPolicy.ActiveAsync(db, p.Subject, true, ct);
+        if (p.ExclusionId != exclusion?.Id || p.ExclusionRevision != exclusion?.Revision)
+            throw Invalid("DAILY_LIMIT_EXCLUSION_CHANGED_RETRY");
+        var excluded = exclusion is not null;
         var now = Now();
-        var context = await ContextAsync(p.Subject, assignment, now, true, ct);
+        var context = await ContextAsync(p.Subject, subjectPolicy, now, true, ct);
         if (context.Policy.Id != p.PolicyVersionId || context.Policy.Revision != p.PolicyRevision || context.Window != p.Window)
             throw Invalid("DAILY_LIMIT_POLICY_OR_DAY_CHANGED_RETRY");
         await valuations.ValidateAsync(p.Valuation, now, ct);
@@ -117,27 +122,27 @@ public sealed class ComplianceDailyLimitService(
             context.Policy.ReferenceCurrencyCode, p.SourcePrincipal, now);
         var usageId = Guid.NewGuid();
         var subjectType = (int)p.Subject.SubjectType;
-        var customerType = (int)assignment.CustomerType;
+        var customerType = (int)subjectPolicy.CustomerType;
         await db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO "ComplianceDailyLimitUsages"
               ("Id","SubjectType","SubjectId","TenantBusinessProfileId","CustomerType","UsageDate",
                "WindowStartUtc","WindowEndUtc","JurisdictionId","TimeZoneId","ReferenceCurrencyCode",
                "OpeningPolicyVersionId","ReservedAmount","ConsumedAmount","Revision","CreatedAt","IsDeleted","CreatedByUserId")
             VALUES ({usageId},{subjectType},{p.Subject.SubjectId},{p.Subject.TenantBusinessProfileId},{customerType},
-               {context.Window.UsageDate},{context.Window.WindowStartUtc},{context.Window.WindowEndUtc},{assignment.JurisdictionId},
+               {context.Window.UsageDate},{context.Window.WindowStartUtc},{context.Window.WindowEndUtc},{subjectPolicy.JurisdictionId},
                {context.Window.TimeZoneId},{context.Policy.ReferenceCurrencyCode},{context.Policy.Id},0,0,1,{now},FALSE,{actorId})
             ON CONFLICT ("SubjectType","SubjectId","UsageDate") DO NOTHING
             """, ct);
         var usage = await db.ComplianceDailyLimitUsages.IgnoreQueryFilters().AsNoTracking()
             .SingleAsync(x => x.SubjectType == p.Subject.SubjectType && x.SubjectId == p.Subject.SubjectId &&
                 x.UsageDate == context.Window.UsageDate, ct);
-        ValidateUsage(usage, p.Subject, assignment, context.Policy, context.Window);
+        ValidateUsage(usage, p.Subject, subjectPolicy, context.Policy, context.Window);
         var updated = await db.Database.ExecuteSqlInterpolatedAsync($"""
             UPDATE "ComplianceDailyLimitUsages"
             SET "ReservedAmount"="ReservedAmount"+{amount},"Revision"="Revision"+1,
                 "LastUpdatedAt"={now},"LastUpdatedByUserId"={actorId}
             WHERE "Id"={usage.Id} AND NOT "IsDeleted"
-              AND "ReservedAmount"+"ConsumedAmount"+{amount}<={context.Policy.DailyLimit}
+              AND ({excluded} OR "ReservedAmount"+"ConsumedAmount"+{amount}<={context.Policy.DailyLimit})
             """, ct);
         if (updated != 1) throw Invalid("DAILY_LIMIT_EXCEEDED");
         var id = Guid.NewGuid();
@@ -148,10 +153,10 @@ public sealed class ComplianceDailyLimitService(
               ("Id","UsageId","PolicyVersionId","OperationType","OperationId","AttemptNumber",
                "SourceCurrencyCode","SourcePrincipal","ReferenceCurrencyCode","ReferenceAmount","FxRate",
                "FxRateObservationId","FxObservedAtUtc","FxRateSource","AcceptedAtUtc","Status","Revision",
-               "RequiresOperationalReview","CreatedAt","IsDeleted","CreatedByUserId")
+               "RequiresOperationalReview","ExclusionId","ExclusionRevision","CreatedAt","IsDeleted","CreatedByUserId")
             VALUES ({id},{usage.Id},{context.Policy.Id},{operationType},{p.OperationId},{attempt},
                {p.SourceCurrencyCode},{p.SourcePrincipal},{p.Valuation.ReferenceCurrencyCode},{amount},{p.Valuation.Rate},
-               {p.Valuation.ObservationId},{p.Valuation.ObservedAtUtc},{p.Valuation.RateSource},{now},1,1,FALSE,{now},FALSE,{actorId})
+               {p.Valuation.ObservationId},{p.Valuation.ObservedAtUtc},{p.Valuation.RateSource},{now},1,1,FALSE,{exclusion?.Id},{exclusion?.Revision},{now},FALSE,{actorId})
             """, ct);
         return Receipt(await ReservationAsync(id, ct), usage);
     }
@@ -166,21 +171,21 @@ public sealed class ComplianceDailyLimitService(
         ValidateInput(subject, operationType, operationId, sourceCurrencyCode, sourcePrincipal);
         await SubjectLockAsync(subject, ct);
         await OperationLockAsync(operationType, operationId, ct);
-        var assignment = await AssignmentAsync(subject, true, ct);
+        var subjectPolicy = await ResolveSubjectAsync(subject, true, ct);
         await FiatAsync(sourceCurrencyCode, ct);
-        await EligibleAsync(subject, assignment, ct);
+        await EligibleAsync(subject, subjectPolicy, ct);
         await NoReviewAsync(subject, ct);
         var history = await OperationHistoryAsync(operationType, operationId, ct);
         var reservation = history.SingleOrDefault(x => x.Status == ComplianceDailyLimitReservationStatus.Reserved)
             ?? throw Invalid("DAILY_LIMIT_RESERVATION_REQUIRED");
         await ValidateOperationHistoryAsync(history, subject, sourceCurrencyCode, sourcePrincipal, null, ct);
         var usage = await UsageAsync(reservation.UsageId, ct);
-        await AssignedUsageAsync(usage, subject, assignment, true, ct);
+        await ValidateRecordedUsageAsync(usage, subject, subjectPolicy, true, ct);
         return Receipt(reservation, usage);
     }
 
     // Only for caller-proven cancellation before provider dispatch. This lookup
-    // deliberately permits release after verification/assignment was revoked.
+    // deliberately permits release after verification or financial eligibility was revoked.
     public async Task<ComplianceDailyLimitReservationReceipt?> FindReservationAsync(
         ComplianceDailyLimitOperationType operationType, Guid operationId, ComplianceDailyLimitSubjectKey subject,
         string sourceCurrencyCode, decimal sourcePrincipal, CancellationToken ct = default)
@@ -271,27 +276,10 @@ public sealed class ComplianceDailyLimitService(
         if (updated != 1) throw Invalid("DAILY_LIMIT_RESERVATION_CHANGED_RETRY");
     }
 
-    private async Task<ComplianceDailyLimitSubjectAssignment> AssignmentAsync(ComplianceDailyLimitSubjectKey subject,
-        bool locked, CancellationToken ct)
-    {
-        var query = locked
-            ? db.ComplianceDailyLimitSubjectAssignments.FromSqlInterpolated($"SELECT * FROM \"ComplianceDailyLimitSubjectAssignments\" WHERE \"SubjectType\"={(int)subject.SubjectType} AND \"SubjectId\"={subject.SubjectId} FOR SHARE")
-            : db.ComplianceDailyLimitSubjectAssignments;
-        var assignment = await query.IgnoreQueryFilters().AsNoTracking().SingleOrDefaultAsync(x =>
-            x.SubjectType == subject.SubjectType && x.SubjectId == subject.SubjectId, ct)
-            ?? throw Invalid("DAILY_LIMIT_ASSIGNMENT_REQUIRED");
-        if (assignment.IsDeleted || !assignment.IsActive || assignment.TenantBusinessProfileId != subject.TenantBusinessProfileId ||
-            !assignment.AssignedAtUtc.HasValue || !assignment.AssignedByUserId.HasValue || assignment.AssignedByUserId == Guid.Empty ||
-            assignment.AssignedAtUtc > Now() ||
-            string.IsNullOrWhiteSpace(assignment.AssignmentReason) || string.IsNullOrWhiteSpace(assignment.EvidenceReference) ||
-            assignment.CustomerType is not (CustomerType.Individual or CustomerType.Business) ||
-            subject.SubjectType == ComplianceDailyLimitSubjectType.CustomerProfile && assignment.CustomerType != CustomerType.Individual ||
-            subject.SubjectType == ComplianceDailyLimitSubjectType.BusinessProfile && assignment.CustomerType != CustomerType.Business)
-            throw Invalid("DAILY_LIMIT_ASSIGNMENT_REQUIRES_REVIEW");
-        return assignment;
-    }
+    private Task<ComplianceDailyLimitResolvedSubject> ResolveSubjectAsync(ComplianceDailyLimitSubjectKey subject,
+        bool locked, CancellationToken ct) => ComplianceDailyLimitSubjectResolver.ResolveAsync(db, subject, locked, ct);
 
-    private async Task EligibleAsync(ComplianceDailyLimitSubjectKey subject, ComplianceDailyLimitSubjectAssignment assignment, CancellationToken ct)
+    private async Task EligibleAsync(ComplianceDailyLimitSubjectKey subject, ComplianceDailyLimitResolvedSubject subjectPolicy, CancellationToken ct)
     {
         if (subject.SubjectType == ComplianceDailyLimitSubjectType.CustomerProfile)
         {
@@ -345,11 +333,11 @@ public sealed class ComplianceDailyLimitService(
             throw Invalid("DAILY_LIMIT_SUBJECT_REQUIRES_OPERATIONAL_REVIEW");
     }
 
-    private async Task AssignedUsageAsync(ComplianceDailyLimitUsage usage, ComplianceDailyLimitSubjectKey subject,
-        ComplianceDailyLimitSubjectAssignment assignment, bool locked, CancellationToken ct)
+    private async Task ValidateRecordedUsageAsync(ComplianceDailyLimitUsage usage, ComplianceDailyLimitSubjectKey subject,
+        ComplianceDailyLimitResolvedSubject subjectPolicy, bool locked, CancellationToken ct)
     {
-        if (usage.IsDeleted || !SameSubject(usage, subject) || usage.CustomerType != assignment.CustomerType ||
-            usage.JurisdictionId != assignment.JurisdictionId)
+        if (usage.IsDeleted || !SameSubject(usage, subject) || usage.CustomerType != subjectPolicy.CustomerType ||
+            usage.JurisdictionId != subjectPolicy.JurisdictionId)
             throw Invalid("DAILY_LIMIT_FROZEN_SUBJECT_REQUIRES_REVIEW");
         var query = locked ? db.ComplianceJurisdictions.FromSqlInterpolated(
             $"SELECT * FROM \"ComplianceJurisdictions\" WHERE \"Id\"={usage.JurisdictionId} FOR SHARE") : db.ComplianceJurisdictions;
@@ -362,11 +350,11 @@ public sealed class ComplianceDailyLimitService(
     }
 
     private async Task<BudgetContext> ContextAsync(ComplianceDailyLimitSubjectKey subject,
-        ComplianceDailyLimitSubjectAssignment assignment, DateTime now, bool locked, CancellationToken ct)
+        ComplianceDailyLimitResolvedSubject subjectPolicy, DateTime now, bool locked, CancellationToken ct)
     {
         var jurisdictions = locked ? db.ComplianceJurisdictions.FromSqlInterpolated(
-            $"SELECT * FROM \"ComplianceJurisdictions\" WHERE \"Id\"={assignment.JurisdictionId} FOR SHARE") : db.ComplianceJurisdictions;
-        var jurisdiction = await jurisdictions.IgnoreQueryFilters().AsNoTracking().SingleOrDefaultAsync(x => x.Id == assignment.JurisdictionId, ct);
+            $"SELECT * FROM \"ComplianceJurisdictions\" WHERE \"Id\"={subjectPolicy.JurisdictionId} FOR SHARE") : db.ComplianceJurisdictions;
+        var jurisdiction = await jurisdictions.IgnoreQueryFilters().AsNoTracking().SingleOrDefaultAsync(x => x.Id == subjectPolicy.JurisdictionId, ct);
         if (jurisdiction is null || jurisdiction.IsDeleted || !jurisdiction.IsActive) throw Invalid("DAILY_LIMIT_JURISDICTION_REQUIRED");
         var open = await db.ComplianceDailyLimitUsages.IgnoreQueryFilters().AsNoTracking().Where(x =>
             x.SubjectType == subject.SubjectType && x.SubjectId == subject.SubjectId &&
@@ -378,12 +366,12 @@ public sealed class ComplianceDailyLimitService(
         {
             policy = await PolicyAsync(open[0].OpeningPolicyVersionId, locked, ct);
             window = Window(open[0]);
-            ValidateUsage(open[0], subject, assignment, policy, window);
+            ValidateUsage(open[0], subject, subjectPolicy, policy, window);
         }
         else
         {
             policy = await db.ComplianceDailyLimitPolicyVersions.IgnoreQueryFilters().AsNoTracking().Where(x =>
-                x.JurisdictionId == assignment.JurisdictionId && x.CustomerType == assignment.CustomerType &&
+                x.JurisdictionId == subjectPolicy.JurisdictionId && x.CustomerType == subjectPolicy.CustomerType &&
                 x.Status == ComplianceDailyLimitPolicyStatus.Published && x.EffectiveFromUtc <= now && !x.IsDeleted)
                 .OrderByDescending(x => x.EffectiveFromUtc).FirstOrDefaultAsync(ct)
                 ?? throw Invalid("DAILY_LIMIT_POLICY_REQUIRED");
@@ -395,7 +383,7 @@ public sealed class ComplianceDailyLimitService(
                 (x.UsageDate == window.UsageDate || x.WindowStartUtc < window.WindowEndUtc && x.WindowEndUtc > window.WindowStartUtc), ct))
                 throw Invalid("DAILY_LIMIT_DAY_CONFIGURATION_REQUIRES_REVIEW");
         }
-        if (policy.JurisdictionId != assignment.JurisdictionId || policy.CustomerType != assignment.CustomerType ||
+        if (policy.JurisdictionId != subjectPolicy.JurisdictionId || policy.CustomerType != subjectPolicy.CustomerType ||
             policy.IsDeleted || !policy.PublishedAtUtc.HasValue || !policy.PublishedByUserId.HasValue ||
             policy.Status is not (ComplianceDailyLimitPolicyStatus.Published or ComplianceDailyLimitPolicyStatus.Retired) ||
             policy.TimeZoneId != jurisdiction.TimeZoneId)
@@ -501,10 +489,10 @@ public sealed class ComplianceDailyLimitService(
     private static bool SameSubject(ComplianceDailyLimitUsage usage, ComplianceDailyLimitSubjectKey subject) =>
         usage.SubjectType == subject.SubjectType && usage.SubjectId == subject.SubjectId && usage.TenantBusinessProfileId == subject.TenantBusinessProfileId;
     private static void ValidateUsage(ComplianceDailyLimitUsage usage, ComplianceDailyLimitSubjectKey subject,
-        ComplianceDailyLimitSubjectAssignment assignment, ComplianceDailyLimitPolicyVersion policy, ComplianceDailyLimitWindow window)
+        ComplianceDailyLimitResolvedSubject subjectPolicy, ComplianceDailyLimitPolicyVersion policy, ComplianceDailyLimitWindow window)
     {
-        if (usage.IsDeleted || !SameSubject(usage, subject) || usage.CustomerType != assignment.CustomerType ||
-            usage.JurisdictionId != assignment.JurisdictionId || usage.ReferenceCurrencyCode != policy.ReferenceCurrencyCode ||
+        if (usage.IsDeleted || !SameSubject(usage, subject) || usage.CustomerType != subjectPolicy.CustomerType ||
+            usage.JurisdictionId != subjectPolicy.JurisdictionId || usage.ReferenceCurrencyCode != policy.ReferenceCurrencyCode ||
             usage.OpeningPolicyVersionId != policy.Id || Window(usage) != window || usage.TimeZoneId != policy.TimeZoneId)
             throw Invalid("DAILY_LIMIT_FROZEN_DAY_REQUIRES_REVIEW");
     }

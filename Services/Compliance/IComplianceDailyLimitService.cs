@@ -23,14 +23,16 @@ public sealed record ComplianceDailyLimitPreparation(
     Guid OperationId,
     string SourceCurrencyCode,
     decimal SourcePrincipal,
-    Guid AssignmentId,
-    long AssignmentRevision,
+    Guid JurisdictionId,
+    long JurisdictionRevision,
     Guid PolicyVersionId,
     long PolicyRevision,
     ComplianceDailyLimitWindow Window,
     ComplianceDailyLimitValuation Valuation,
     Guid? ExistingReservationId = null,
-    Guid? ExpectedReleasedReservationId = null);
+    Guid? ExpectedReleasedReservationId = null,
+    Guid? ExclusionId = null,
+    long? ExclusionRevision = null);
 
 public sealed record ComplianceDailyLimitReservationReceipt(
     Guid ReservationId, Guid UsageId, ComplianceDailyLimitOperationType OperationType,
