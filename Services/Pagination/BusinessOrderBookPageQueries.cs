@@ -22,6 +22,7 @@ public static class BusinessOrderBookPageQueries
         var levels = db.TradeOrders.AsNoTracking()
             .Where(x => x.MarketplacePairId == pairId && x.Side == side && !x.IsDeleted &&
                 (x.Status == TradeOrderStatus.Open || x.Status == TradeOrderStatus.PartiallyFilled) &&
+                x.TimeInForce != TradeOrderTimeInForce.ImmediateOrCancel &&
                 x.RemainingQuantity > 0m && x.LimitPrice != null &&
                 (!x.ExpiresAt.HasValue || x.ExpiresAt > now))
             .GroupBy(x => x.LimitPrice!.Value)

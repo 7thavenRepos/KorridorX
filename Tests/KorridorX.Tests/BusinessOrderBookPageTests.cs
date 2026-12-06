@@ -19,7 +19,7 @@ public sealed class BusinessOrderBookPageTests
         using var db = SearchHelpTestScopes.Database();
         var sql = BusinessOrderBookPageQueries.Levels(db, Guid.NewGuid(), side, DateTime.UtcNow)
             .Skip(120).Take(20).ToQueryString();
-        foreach (var fragment in new[] { "GROUP BY", "ORDER BY", "OFFSET", "LIMIT", "RemainingQuantity", "ExpiresAt", "IsDeleted" })
+        foreach (var fragment in new[] { "GROUP BY", "ORDER BY", "OFFSET", "LIMIT", "RemainingQuantity", "ExpiresAt", "IsDeleted", "TimeInForce" })
             Assert.Contains(fragment, sql);
         Assert.Contains("sum(", sql.ToLowerInvariant());
         Assert.Contains("count(", sql.ToLowerInvariant());

@@ -1,3 +1,7 @@
+using System.Data;
+using System.Security.Cryptography;
+using System.Text;
+using Npgsql;
 using KorridorX.Data;
 using KorridorX.Dtos.Marketplace;
 using KorridorX.Infrastructure;
@@ -15,15 +19,18 @@ public class MarketplaceOrderService : IMarketplaceOrderService
     private readonly AppDbContext _db;
     private readonly IFinancialReservationService _reservationService;
     private readonly IMarketplaceMatchingEngine _matchingEngine;
+    private readonly ILogger<MarketplaceOrderService> _logger;
 
     public MarketplaceOrderService(
         AppDbContext db,
         IFinancialReservationService reservationService,
-        IMarketplaceMatchingEngine matchingEngine)
+        IMarketplaceMatchingEngine matchingEngine,
+        ILogger<MarketplaceOrderService> logger)
     {
         _db = db;
         _reservationService = reservationService;
         _matchingEngine = matchingEngine;
+        _logger = logger;
     }
 
     public async Task<IReadOnlyList<MarketplacePairDto>> GetActivePairsAsync(CancellationToken ct = default)
@@ -103,6 +110,26 @@ public class MarketplaceOrderService : IMarketplaceOrderService
             throw new InvalidOperationException("Only good-till-cancelled and immediate-or-cancel orders are enabled in the initial marketplace release.");
         }
 
+        if (request.Side is not TradeOrderSide.Buy and not TradeOrderSide.Sell)
+            throw new InvalidOperationException("Invalid marketplace order side.");
+
+        // A keyed immediate request is a single durable financial intent. Its
+        // order primary key is scoped to the authenticated consumer, so the
+        // database itself prevents two reservations for the same request.
+        Guid? keyedOrderId = null;
+        if (request.ClientRequestId.HasValue)
+        {
+            if (request.ClientRequestId.Value == Guid.Empty ||
+                request.TimeInForce != TradeOrderTimeInForce.ImmediateOrCancel ||
+                request.ExpiresAt.HasValue)
+                throw new InvalidOperationException("A client request ID is supported only for immediate orders with a server-managed expiry.");
+
+            keyedOrderId = InstantOrderId(userId, request.ClientRequestId.Value);
+            var prior = await FindKeyedOrderAsync(keyedOrderId.Value, userId, request, ct);
+            if (prior is not null)
+                return prior; // Read only: never run matching again on replay.
+        }
+
         var profile = await _db.CustomerProfiles
             .AsNoTracking()
             .FirstOrDefaultAsync(x => x.UserId == userId && !x.IsDeleted, ct)
@@ -143,6 +170,7 @@ public class MarketplaceOrderService : IMarketplaceOrderService
 
         var order = new TradeOrder
         {
+            Id = keyedOrderId ?? Guid.NewGuid(),
             Reference = GenerateReference("KXORD"),
             MarketplacePairId = pair.Id,
             MarketplacePair = pair,
@@ -164,48 +192,55 @@ public class MarketplaceOrderService : IMarketplaceOrderService
             CreatedByUserId = userId
         };
 
-        await using (var tx = await _db.Database.BeginTransactionAsync(ct))
+        try
         {
-            _db.TradeOrders.Add(order);
-            await _db.SaveChangesAsync(ct);
-
-            var reservationAccount = request.Side == TradeOrderSide.Sell ? baseAccount : quoteAccount;
-            var reservationAmount = request.Side == TradeOrderSide.Sell
-                ? request.Quantity
-                : request.Quantity * request.LimitPrice!.Value;
-
-            var reservation = await _reservationService.ReserveAsync(
-                reservationAccount.Id,
-                FinancialReservationType.MarketplaceTrade,
-                nameof(TradeOrder),
-                order.Id,
-                reservationAmount,
-                userId,
-                nameof(MarketplacePair),
-                pair.Id,
-                ct);
-
-            order.ReservationId = reservation.Id;
-            order.Reservation = reservation;
-            order.Status = TradeOrderStatus.Open;
-            order.OpenedAt = DateTime.UtcNow;
-            order.LastUpdatedAt = DateTime.UtcNow;
-            order.LastUpdatedByUserId = userId;
-
-            await _db.SaveChangesAsync(ct);
-            await tx.CommitAsync(ct);
-        }
-
-        await _matchingEngine.MatchOrderAsync(order.Id, ct);
-
-        if (request.TimeInForce == TradeOrderTimeInForce.ImmediateOrCancel)
-        {
-            var refreshed = await _db.TradeOrders.AsNoTracking().FirstAsync(x => x.Id == order.Id, ct);
-            if (refreshed.Status is TradeOrderStatus.Open or TradeOrderStatus.PartiallyFilled)
+            await using (var tx = await _db.Database.BeginTransactionAsync(ct))
             {
-                await CancelOrderAsync(userId, order.Id, ct);
+                _db.TradeOrders.Add(order);
+                await _db.SaveChangesAsync(ct);
+
+                var reservationAccount = request.Side == TradeOrderSide.Sell ? baseAccount : quoteAccount;
+                var reservationAmount = request.Side == TradeOrderSide.Sell
+                    ? request.Quantity
+                    : request.Quantity * request.LimitPrice!.Value;
+
+                var reservation = await _reservationService.ReserveAsync(
+                    reservationAccount.Id,
+                    FinancialReservationType.MarketplaceTrade,
+                    nameof(TradeOrder),
+                    order.Id,
+                    reservationAmount,
+                    userId,
+                    nameof(MarketplacePair),
+                    pair.Id,
+                    ct);
+
+                order.ReservationId = reservation.Id;
+                order.Reservation = reservation;
+                order.Status = TradeOrderStatus.Open;
+                order.OpenedAt = DateTime.UtcNow;
+                if (order.TimeInForce == TradeOrderTimeInForce.ImmediateOrCancel)
+                    order.ExpiresAt = order.OpenedAt.Value.AddMinutes(1);
+                order.LastUpdatedAt = DateTime.UtcNow;
+                order.LastUpdatedByUserId = userId;
+
+                await _db.SaveChangesAsync(ct);
+                await tx.CommitAsync(ct);
             }
         }
+        catch (DbUpdateException ex) when (keyedOrderId.HasValue &&
+            ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
+        {
+            // The losing transaction has been disposed. Only return an order
+            // if the winning committed row is this exact consumer's intent.
+            _db.ChangeTracker.Clear();
+            var prior = await FindKeyedOrderAsync(keyedOrderId.Value, userId, request, ct);
+            if (prior is not null)
+                return prior;
+            throw;
+        }
+
+        await MatchAndCloseAsync(order, token => CancelOrderAsync(userId, order.Id, token), ct);
 
         return await GetOrderAsync(userId, order.Id, ct);
     }
@@ -215,7 +250,8 @@ public class MarketplaceOrderService : IMarketplaceOrderService
         Guid orderId,
         CancellationToken ct = default)
     {
-        await using var tx = await _db.Database.BeginTransactionAsync(ct);
+        _db.ChangeTracker.Clear();
+        await using var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
 
         var order = await _db.TradeOrders
             .Include(x => x.MarketplacePair)
@@ -279,6 +315,112 @@ public class MarketplaceOrderService : IMarketplaceOrderService
         return ToDto(order);
     }
 
+    public async Task<ConsumerOrderDetailDto?> GetConsumerOrderDetailAsync(
+        Guid userId, Guid orderId, int page = 1, int pageSize = 20,
+        CancellationToken ct = default)
+    {
+        if (page < 1 || page > 1000000 || pageSize < 1 || pageSize > 50)
+            throw new InvalidOperationException("Invalid order detail pagination.");
+
+        // A consistent snapshot across status, aggregate settlement and the fill page.
+        await using var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct);
+        var order = await _db.TradeOrders.AsNoTracking().Include(x => x.MarketplacePair)
+            .SingleOrDefaultAsync(x => x.Id == orderId && !x.IsDeleted &&
+                x.OwnerType == FinancialAccountOwnerType.User && x.OwnerId == userId, ct);
+        if (order is null)
+        {
+            await tx.CommitAsync(ct);
+            return null;
+        }
+
+        var matches = _db.TradeMatches.AsNoTracking().Where(x => !x.IsDeleted &&
+            (x.BuyOrderId == orderId || x.SellOrderId == orderId));
+        var settled = matches.Where(x => x.Status == TradeMatchStatus.Settled &&
+            x.Trade != null && !x.Trade.IsDeleted && x.Trade.Status == TradeStatus.Completed &&
+            x.Trade.BaseLedgerTransactionId.HasValue && x.Trade.QuoteLedgerTransactionId.HasValue);
+        var settledBase = await settled.SumAsync(x => x.BaseQuantity, ct);
+        var settledQuote = await settled.SumAsync(x => x.QuoteQuantity, ct);
+        if (settledBase > order.FilledQuantity)
+            throw new InvalidOperationException("Marketplace execution requires reconciliation.");
+        var totalFills = await matches.CountAsync(ct);
+        var rows = await matches.OrderBy(x => x.MatchedAt).ThenBy(x => x.Id)
+            .Skip((page - 1) * pageSize).Take(pageSize)
+            .Select(x => new
+            {
+                x.Reference, x.Price, x.BaseQuantity, x.QuoteQuantity, x.MatchedAt,
+                IsSettled = x.Status == TradeMatchStatus.Settled && x.Trade != null &&
+                    !x.Trade.IsDeleted && x.Trade.Status == TradeStatus.Completed &&
+                    x.Trade.BaseLedgerTransactionId.HasValue && x.Trade.QuoteLedgerTransactionId.HasValue,
+                CompletedAt = x.Trade == null ? null : x.Trade.CompletedAt,
+                TradeReference = x.Trade == null ? null : x.Trade.Reference
+            }).ToListAsync(ct);
+        var fills = rows.Select(x => new ConsumerOrderFillDto(x.Reference, x.Price,
+            x.BaseQuantity, x.QuoteQuantity, x.IsSettled, x.MatchedAt,
+            x.IsSettled ? x.CompletedAt : null, x.IsSettled ? x.TradeReference : null)).ToList();
+        await tx.CommitAsync(ct);
+        return new ConsumerOrderDetailDto(ToDto(order), order.MarketplacePair.BaseAssetCode,
+            order.MarketplacePair.QuoteAssetCode, order.FilledAt, order.CancelledAt, order.RejectedAt,
+            settledBase, settledQuote, order.FilledQuantity - settledBase, page, pageSize, totalFills, fills);
+    }
+
+    public async Task<InstantOrderExecutionDto?> GetInstantExecutionAsync(
+        Guid userId, Guid clientRequestId, CancellationToken ct = default)
+    {
+        if (clientRequestId == Guid.Empty)
+            throw new InvalidOperationException("A nonempty client request ID is required.");
+
+        var orderId = InstantOrderId(userId, clientRequestId);
+        // Keep order and ledger-settlement observations in one database snapshot.
+        await using var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct);
+        var order = await _db.TradeOrders.AsNoTracking().Include(x => x.MarketplacePair)
+            .SingleOrDefaultAsync(x => x.Id == orderId && !x.IsDeleted &&
+                x.OwnerType == FinancialAccountOwnerType.User && x.OwnerId == userId &&
+                x.TimeInForce == TradeOrderTimeInForce.ImmediateOrCancel, ct);
+        if (order is null)
+        {
+            await tx.CommitAsync(ct);
+            return null;
+        }
+
+        var settled = await _db.TradeMatches.AsNoTracking()
+            .Where(x => !x.IsDeleted && (x.BuyOrderId == orderId || x.SellOrderId == orderId) &&
+                x.Status == TradeMatchStatus.Settled && x.Trade != null && !x.Trade.IsDeleted &&
+                x.Trade.Status == TradeStatus.Completed && x.Trade.BaseLedgerTransactionId.HasValue &&
+                x.Trade.QuoteLedgerTransactionId.HasValue)
+            .Select(x => new { x.BaseQuantity, x.QuoteQuantity })
+            .ToListAsync(ct);
+        var settledBase = settled.Sum(x => x.BaseQuantity);
+        var settledQuote = settled.Sum(x => x.QuoteQuantity);
+        if (settledBase > order.FilledQuantity)
+            throw new InvalidOperationException("Marketplace execution requires reconciliation.");
+        await tx.CommitAsync(ct);
+        return new InstantOrderExecutionDto(ToDto(order), settledBase, settledQuote,
+            order.FilledQuantity - settledBase);
+    }
+
+    private static Guid InstantOrderId(Guid userId, Guid clientRequestId)
+    {
+        var key = Encoding.UTF8.GetBytes($"KorridorX:ConsumerMarketplace:IOC:v1:{userId:N}:{clientRequestId:N}");
+        return new Guid(SHA256.HashData(key).AsSpan(0, 16));
+    }
+
+    private async Task<TradeOrderDto?> FindKeyedOrderAsync(
+        Guid orderId, Guid userId, CreateTradeOrderRequestDto request, CancellationToken ct)
+    {
+        // Include soft-deleted rows: an old financial intent must not be recreated.
+        var existing = await _db.TradeOrders.AsNoTracking().Include(x => x.MarketplacePair)
+            .SingleOrDefaultAsync(x => x.Id == orderId, ct);
+        if (existing is null)
+            return null;
+        if (existing.IsDeleted || existing.OwnerType != FinancialAccountOwnerType.User ||
+            existing.OwnerId != userId || existing.MarketplacePairId != request.MarketplacePairId ||
+            existing.Side != request.Side || existing.OrderType != request.OrderType ||
+            existing.TimeInForce != request.TimeInForce || existing.OriginalQuantity != request.Quantity ||
+            existing.LimitPrice != request.LimitPrice)
+            throw new InvalidOperationException("This client request ID cannot be used for this order.");
+        return ToDto(existing);
+    }
+
     public async Task<PagedResult<TradeOrderDto>> GetMyOrdersAsync(
         Guid userId,
         int page = 1,
@@ -324,6 +466,9 @@ public class MarketplaceOrderService : IMarketplaceOrderService
         CreateTradeOrderRequestDto request,
         CancellationToken ct = default)
     {
+        if (request.ClientRequestId.HasValue)
+            throw new InvalidOperationException("Client request IDs are supported only for consumer immediate orders.");
+
         if (request.OrderType != TradeOrderType.Limit)
             throw new InvalidOperationException("Only limit orders are enabled in the initial marketplace release.");
 
@@ -403,6 +548,8 @@ public class MarketplaceOrderService : IMarketplaceOrderService
             order.Reservation = reservation;
             order.Status = TradeOrderStatus.Open;
             order.OpenedAt = DateTime.UtcNow;
+            if (order.TimeInForce == TradeOrderTimeInForce.ImmediateOrCancel)
+                order.ExpiresAt = order.OpenedAt.Value.AddMinutes(1);
             order.LastUpdatedAt = DateTime.UtcNow;
             order.LastUpdatedByUserId = actionedByUserId;
 
@@ -410,14 +557,8 @@ public class MarketplaceOrderService : IMarketplaceOrderService
             await tx.CommitAsync(ct);
         }
 
-        await _matchingEngine.MatchOrderAsync(order.Id, ct);
-
-        if (request.TimeInForce == TradeOrderTimeInForce.ImmediateOrCancel)
-        {
-            var refreshed = await _db.TradeOrders.AsNoTracking().FirstAsync(x => x.Id == order.Id, ct);
-            if (refreshed.Status is TradeOrderStatus.Open or TradeOrderStatus.PartiallyFilled)
-                await CancelOrderForOwnerAsync(ownerType, ownerId, actionedByUserId, order.Id, ct);
-        }
+        await MatchAndCloseAsync(order,
+            token => CancelOrderForOwnerAsync(ownerType, ownerId, actionedByUserId, order.Id, token), ct);
 
         return await GetOrderForOwnerAsync(ownerType, ownerId, order.Id, ct);
     }
@@ -429,7 +570,8 @@ public class MarketplaceOrderService : IMarketplaceOrderService
         Guid orderId,
         CancellationToken ct = default)
     {
-        await using var tx = await _db.Database.BeginTransactionAsync(ct);
+        _db.ChangeTracker.Clear();
+        await using var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
 
         var order = await _db.TradeOrders
             .Include(x => x.MarketplacePair)
@@ -516,6 +658,53 @@ public class MarketplaceOrderService : IMarketplaceOrderService
             Items = items.Select(ToDto).ToList(),
             Meta = new PageMeta { Page = page, PageSize = pageSize, TotalItems = total }
         };
+    }
+
+    private async Task MatchAndCloseAsync(
+        TradeOrder order,
+        Func<CancellationToken, Task<TradeOrderDto>> cancel,
+        CancellationToken ct)
+    {
+        var immediate = order.TimeInForce == TradeOrderTimeInForce.ImmediateOrCancel;
+        // Reservation creation committed before matching. Do not reuse tracked rows
+        // across the transaction boundary or assume an exception means no match.
+        _db.ChangeTracker.Clear();
+        try
+        {
+            await _matchingEngine.MatchOrderAsync(order.Id, ct);
+        }
+        catch
+        {
+            if (immediate)
+            {
+                try { await CloseImmediateRemainderAsync(order.Id, cancel); }
+                catch (Exception cleanupError)
+                {
+                    // Expiry maintenance can retry the durable deadline. Preserve the
+                    // original match exception and do not repeat the trade.
+                    _logger.LogError(cleanupError,
+                        "Immediate order {OrderId} needs expiry maintenance.", order.Id);
+                }
+            }
+            throw;
+        }
+
+        if (immediate)
+            await CloseImmediateRemainderAsync(order.Id, cancel);
+    }
+
+    private async Task CloseImmediateRemainderAsync(
+        Guid orderId,
+        Func<CancellationToken, Task<TradeOrderDto>> cancel)
+    {
+        // A disconnected client must not prevent release of unmatched funds.
+        // Cancellation retains obligations for already committed, unsettled matches.
+        using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        _db.ChangeTracker.Clear();
+        var refreshed = await _db.TradeOrders.AsNoTracking()
+            .FirstAsync(x => x.Id == orderId, cleanup.Token);
+        if (refreshed.Status is TradeOrderStatus.Open or TradeOrderStatus.PartiallyFilled)
+            await cancel(cleanup.Token);
     }
 
     private async Task<decimal> CalculateCancellationReleaseAmountAsync(TradeOrder order, CancellationToken ct)

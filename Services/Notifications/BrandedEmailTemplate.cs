@@ -12,7 +12,8 @@ public sealed record BrandedEmailContent(string Html, string PlainText);
 /// </summary>
 public static class BrandedEmailTemplate
 {
-    public static BrandedEmailContent Render(string subject, string body, string frontendBaseUrl)
+    public static BrandedEmailContent Render(
+        string subject, string body, string frontendBaseUrl, bool includeAppAction = true)
     {
         var encode = HtmlEncoder.Default;
         var appUrl = ResolveAppUrl(frontendBaseUrl);
@@ -25,7 +26,9 @@ public static class BrandedEmailTemplate
             ? "<span style=\"font-size:26px;font-weight:700;color:#ffebef;\">KorridorX</span>"
             : $"<img src=\"{encode.Encode(appUrl + "/assets/brand/korridorx-symbol.png")}\" width=\"25\" height=\"31\" alt=\"\" style=\"display:inline-block;vertical-align:middle;border:0;\" />" +
               $" <img src=\"{encode.Encode(appUrl + "/assets/brand/korridorx-logo-light.png")}\" width=\"140\" height=\"31\" alt=\"KorridorX\" style=\"display:inline-block;vertical-align:middle;border:0;\" />";
-        var action = appUrl is null ? "" : $"""
+        // Account-security emails already contain their own specific instructions.
+        // Do not add a competing homepage button.
+        var action = appUrl is null || !includeAppAction ? "" : $"""
             <p style="margin:28px 0 0;"><a href="{encode.Encode(appUrl)}" style="display:inline-block;background:#ffebef;color:#005b31;padding:15px 25px;border-radius:32px;font-size:16px;font-weight:700;text-decoration:none;">Open KorridorX</a></p>
             """;
         var support = appUrl is null ? "Open KorridorX and choose Support if you need help."
@@ -71,7 +74,7 @@ public static class BrandedEmailTemplate
             </html>
             """;
         var plain = subject + "\n\n" + ToPlainText(content) +
-            (appUrl is null ? "" : "\n\nOpen KorridorX: " + appUrl) +
+            (appUrl is null || !includeAppAction ? "" : "\n\nOpen KorridorX: " + appUrl) +
             "\n\nNeed help? Open KorridorX and choose Support.\nKeep your password, PIN and verification codes private.";
         return new(html, plain);
     }
@@ -81,7 +84,10 @@ public static class BrandedEmailTemplate
         // Keep the href alongside the text so actions still work in plain-text
         // clients. Action URLs and one-time codes are never rewritten.
         var linked = Regex.Replace(html, "<a\\b[^>]*href=[\"'](?<url>[^\"']+)[\"'][^>]*>(?<label>.*?)</a>",
-            match => match.Groups["label"].Value + " (" + match.Groups["url"].Value + ")",
+            match => WebUtility.HtmlDecode(match.Groups["label"].Value) ==
+                     WebUtility.HtmlDecode(match.Groups["url"].Value)
+                ? match.Groups["label"].Value
+                : match.Groups["label"].Value + " (" + match.Groups["url"].Value + ")",
             RegexOptions.IgnoreCase | RegexOptions.Singleline);
         var lines = Regex.Replace(linked, @"<br\s*/?>|</(?:p|div|li|h[1-6])\s*>", "\n", RegexOptions.IgnoreCase);
         return WebUtility.HtmlDecode(Regex.Replace(lines, "<[^>]+>", "")).Trim();

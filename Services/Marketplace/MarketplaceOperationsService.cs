@@ -1,3 +1,4 @@
+using System.Data;
 using KorridorX.Data;
 using KorridorX.Dtos.Marketplace;
 using KorridorX.Infrastructure;
@@ -428,7 +429,9 @@ public class MarketplaceOperationsService : IMarketplaceOperationsService
         {
             try
             {
-                await using var tx = await _db.Database.BeginTransactionAsync(ct);
+                ct.ThrowIfCancellationRequested();
+                _db.ChangeTracker.Clear();
+                await using var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
 
                 var order = await _db.TradeOrders
                     .FirstOrDefaultAsync(x => x.Id == orderId && !x.IsDeleted, ct);
@@ -453,7 +456,6 @@ public class MarketplaceOperationsService : IMarketplaceOperationsService
                         actionedByUserId,
                         ct);
 
-                    released += releaseAmount;
                 }
 
                 order.Status = TradeOrderStatus.Expired;
@@ -462,8 +464,14 @@ public class MarketplaceOperationsService : IMarketplaceOperationsService
 
                 await _db.SaveChangesAsync(ct);
                 await tx.CommitAsync(ct);
+                released += releaseAmount;
                 expired++;
                 _db.ChangeTracker.Clear();
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                _db.ChangeTracker.Clear();
+                throw;
             }
             catch (Exception ex)
             {
@@ -499,9 +507,15 @@ public class MarketplaceOperationsService : IMarketplaceOperationsService
         {
             try
             {
+                ct.ThrowIfCancellationRequested();
                 _db.ChangeTracker.Clear();
                 await _settlementService.SettleMatchAsync(matchId, ct);
                 recovered++;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                _db.ChangeTracker.Clear();
+                throw;
             }
             catch (Exception ex)
             {
@@ -653,4 +667,66 @@ public class MarketplaceOperationsService : IMarketplaceOperationsService
                 TotalItems = total
             }
         };
+}
+
+
+// Registered with the API's other hosted services. Opt-in until the financial
+// regression and staging gates pass. Never creates orders or calls a provider.
+public sealed class MarketplaceMaintenanceWorker(
+    IServiceScopeFactory scopes,
+    IConfiguration configuration,
+    ILogger<MarketplaceMaintenanceWorker> logger) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        if (!configuration.GetValue<bool>("MarketplaceMaintenance:Enabled")) return;
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
+        try
+        {
+            do { await RunCycleAsync(stoppingToken); }
+            while (await timer.WaitForNextTickAsync(stoppingToken));
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+    }
+
+    public async Task RunCycleAsync(CancellationToken stoppingToken)
+    {
+        // Independent scopes and deadlines: a failed expiry batch must not
+        // prevent a settlement recovery attempt. No overlapping local cycles.
+        await RunPhaseAsync("expiry", async (service, ct) =>
+        {
+            var result = await service.ExpireOrdersAsync(50, ct: ct);
+            if (result.Candidates > 0)
+                logger.LogInformation("Marketplace expiry: {Expired}/{Candidates}; {Failures} failed.",
+                    result.ExpiredOrders, result.Candidates, result.Failures.Count);
+        }, stoppingToken);
+        await RunPhaseAsync("settlement recovery", async (service, ct) =>
+        {
+            var result = await service.RecoverSettlementsAsync(50, ct);
+            if (result.Candidates > 0)
+                logger.LogInformation("Marketplace recovery: {Recovered}/{Candidates}; {Failures} failed.",
+                    result.RecoveredMatches, result.Candidates, result.Failures.Count);
+        }, stoppingToken);
+    }
+
+    private async Task RunPhaseAsync(string phase,
+        Func<IMarketplaceOperationsService, CancellationToken, Task> action,
+        CancellationToken stoppingToken)
+    {
+        stoppingToken.ThrowIfCancellationRequested();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(30));
+        try
+        {
+            await using var scope = scopes.CreateAsyncScope();
+            await action(scope.ServiceProvider.GetRequiredService<IMarketplaceOperationsService>(), deadline.Token);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            // Only log the exception type; no raw database or customer payloads.
+            logger.LogWarning("Marketplace maintenance {Phase} interrupted ({ErrorType}); later cycles can retry.",
+                phase, ex.GetType().Name);
+        }
+    }
 }

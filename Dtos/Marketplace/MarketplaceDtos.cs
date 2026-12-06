@@ -21,7 +21,8 @@ public record CreateTradeOrderRequestDto(
     decimal? LimitPrice,
     TradeOrderTimeInForce TimeInForce = TradeOrderTimeInForce.GoodTillCancelled,
     DateTime? ExpiresAt = null,
-    string? TransactionPin = null);
+    string? TransactionPin = null,
+    Guid? ClientRequestId = null);
 
 public record TradeOrderDto(
     Guid Id,
@@ -40,6 +41,39 @@ public record TradeOrderDto(
     DateTime CreatedAt,
     DateTime? OpenedAt,
     DateTime? ExpiresAt);
+
+// Filled quantity represents matches, not necessarily completed ledger settlement.
+public record InstantOrderExecutionDto(
+    TradeOrderDto Order,
+    decimal SettledBaseQuantity,
+    decimal SettledQuoteQuantity,
+    decimal UnsettledBaseQuantity);
+
+// Only the authenticated owner's order and non-identifying execution data.
+public record ConsumerOrderFillDto(
+    string MatchReference,
+    decimal Price,
+    decimal BaseQuantity,
+    decimal QuoteQuantity,
+    bool IsSettled,
+    DateTime MatchedAt,
+    DateTime? CompletedAt,
+    string? TradeReference);
+
+public record ConsumerOrderDetailDto(
+    TradeOrderDto Order,
+    string BaseAssetCode,
+    string QuoteAssetCode,
+    DateTime? FilledAt,
+    DateTime? CancelledAt,
+    DateTime? RejectedAt,
+    decimal SettledBaseQuantity,
+    decimal SettledQuoteQuantity,
+    decimal UnsettledBaseQuantity,
+    int Page,
+    int PageSize,
+    int TotalFills,
+    IReadOnlyList<ConsumerOrderFillDto> Fills);
 
 public record OrderBookLevelDto(decimal Price, decimal Quantity, int OrderCount);
 

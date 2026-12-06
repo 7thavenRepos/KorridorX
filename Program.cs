@@ -397,6 +397,9 @@ builder.Services.AddScoped<IMarketplaceSettlementService, MarketplaceSettlementS
 builder.Services.AddScoped<IMarketplaceOperationsService, MarketplaceOperationsService>();
 builder.Services.AddScoped<IMarketplaceMatchingEngine, MarketplaceMatchingEngine>();
 builder.Services.AddScoped<IMarketplaceOrderService, MarketplaceOrderService>();
+builder.Services.AddScoped<HouseSendExecutionAssessmentService>();
+builder.Services.AddScoped<HouseSendRoutingCoordinator>();
+builder.Services.AddScoped<HouseSendDispatchRouter>();
 builder.Services.AddScoped<IBusinessTradingRfqService, BusinessTradingRfqService>();
 builder.Services.AddScoped<KorridorX.Services.BusinessTrading.IBusinessTradingService, KorridorX.Services.BusinessTrading.BusinessTradingService>();
 builder.Services.AddScoped<IBusinessPricingService, BusinessPricingService>();
@@ -522,6 +525,7 @@ builder.Services.AddHostedService<EmbeddedWebhookDeliveryWorker>();
 builder.Services.AddHostedService<ComplianceRescreeningWorker>();
 builder.Services.AddHostedService<DataRetentionWorker>();
 builder.Services.AddHostedService<SupportSlaWorker>();
+builder.Services.AddHostedService<MarketplaceMaintenanceWorker>();
 builder.Services.AddHostedService<TreasurySyncWorker>();
 builder.Services.AddHostedService<AccountingSyncWorker>();
 

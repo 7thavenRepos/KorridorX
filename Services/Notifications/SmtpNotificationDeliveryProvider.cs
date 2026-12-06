@@ -44,7 +44,13 @@ public sealed class SmtpNotificationDeliveryProvider : INotificationDeliveryProv
 
         try
         {
-            var content = BrandedEmailTemplate.Render(notification.Subject, notification.Body, _frontendBaseUrl);
+            var isAccountSecurity = string.Equals(
+                notification.RelatedEntityType,
+                NotificationSecurityPolicy.AccountSecurityEntityType,
+                StringComparison.Ordinal);
+            var content = BrandedEmailTemplate.Render(
+                notification.Subject, notification.Body, _frontendBaseUrl,
+                includeAppAction: !isAccountSecurity);
             using var message = new MailMessage
             {
                 From = new MailAddress(_options.Smtp.FromAddress, _options.Smtp.FromName),

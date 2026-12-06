@@ -11,6 +11,9 @@ public interface IMarketplaceOrderService
     Task<TradeOrderDto> CreateOrderAsync(Guid userId, CreateTradeOrderRequestDto request, CancellationToken ct = default);
     Task<TradeOrderDto> CancelOrderAsync(Guid userId, Guid orderId, CancellationToken ct = default);
     Task<TradeOrderDto> GetOrderAsync(Guid userId, Guid orderId, CancellationToken ct = default);
+    Task<ConsumerOrderDetailDto?> GetConsumerOrderDetailAsync(Guid userId, Guid orderId,
+        int page = 1, int pageSize = 20, CancellationToken ct = default);
+    Task<InstantOrderExecutionDto?> GetInstantExecutionAsync(Guid userId, Guid clientRequestId, CancellationToken ct = default);
     Task<PagedResult<TradeOrderDto>> GetMyOrdersAsync(Guid userId, int page = 1, int pageSize = 20, CancellationToken ct = default);
     Task<TradeOrderDto> CreateOrderForOwnerAsync(
         FinancialAccountOwnerType ownerType,

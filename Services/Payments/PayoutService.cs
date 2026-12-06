@@ -25,6 +25,8 @@ using KorridorX.Services.Security;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using KorridorX.Services.Providers;
+using KorridorX.Services.Treasury;
+using KorridorX.Services.FinancialCore;
 
 namespace KorridorX.Services.Payments;
 
@@ -45,6 +47,8 @@ public class PayoutService : IPayoutService
     private readonly IProviderPayoutLiquidityService _liquidity;
     private readonly ILogger<PayoutService> _logger;
     private readonly IComplianceDailyLimitService _dailyLimits;
+    private readonly HouseSendDispatchRouter? _houseRouting;
+    private readonly IFinancialReservationService? _houseReservations;
     private string _dispatchStage = "idle";
 
     public PayoutService(AppDbContext db, IReferenceGenerator referenceGenerator,
@@ -72,7 +76,9 @@ public class PayoutService : IPayoutService
         IProviderWalletResolver wallets, PaymentChannelService channels,
         IProviderPayoutLiquidityService liquidity,
         IComplianceDailyLimitService dailyLimits,
-        ILogger<PayoutService>? logger = null)
+        ILogger<PayoutService>? logger = null,
+        HouseSendDispatchRouter? houseRouting = null,
+        IFinancialReservationService? houseReservations = null)
     {
         _db = db;
         _referenceGenerator = referenceGenerator;
@@ -87,6 +93,8 @@ public class PayoutService : IPayoutService
         _wallets = wallets; _channels = channels; _liquidity = liquidity;
         _logger = logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<PayoutService>.Instance;
         _dailyLimits = dailyLimits ?? throw new ArgumentNullException(nameof(dailyLimits));
+        _houseRouting = houseRouting;
+        _houseReservations = houseReservations;
     }
 
     public async Task<PayoutDetailsDto> DispatchForTransferAsync(
@@ -284,6 +292,47 @@ public class PayoutService : IPayoutService
             transfer.DestinationCurrencyCode, transfer.DestinationAmount,
             walletId, ct);
 
+        // Optional pilot: policy must explicitly specify one pair, environment,
+        // amount cap and cost assumptions. No new house trade on admin retries.
+        // Revalidate budget eligibility before any treasury execution; the
+        // normal claim still performs its own mandatory check under lock.
+        var routingPolicy = _houseRouting?.Policy(transfer, _wallets.EnvironmentName);
+        if (_houseRouting is not null && _houseReservations is not null && routingPolicy is not null &&
+            routingPolicy.CanStart(transfer, source) && payout.Status == PayoutStatus.Pending && payout.Attempts.Count == 0)
+        {
+            _dispatchStage = "house_routing_preflight";
+            await using (var budget = await _db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct))
+            {
+                await _dailyLimits.EnsureReservedAsync(ComplianceDailyLimitOperationType.Transfer, transfer.Id,
+                    ComplianceDailyLimitTransferPolicy.Subject(transfer), transfer.SourceCurrencyCode, transfer.SourceAmount, ct);
+                await budget.CommitAsync(ct);
+            }
+            _dispatchStage = "house_routing";
+            await _houseRouting.ExecuteAsync(transfer, payout.Id, source, walletId,
+                _wallets.EnvironmentName, _wallets.ConnectionKey, ct);
+        }
+        // Check the same pinned provider wallet again after a fully matched
+        // order (including restart/replay with new execution disabled). A balance
+        // observation is not a provider reservation. Never authorize the routed
+        // branch unless this check was actually completed in this dispatch call.
+        var routedLiquidityChecked = false;
+        if (routingPolicy is not null && _houseReservations is not null)
+        {
+            var houseOrderId = HouseSendOrderStagingService.OrderIdForTransfer(transfer.Id);
+            if (await _db.TradeOrders.IgnoreQueryFilters().AsNoTracking().AnyAsync(x =>
+                x.Id == houseOrderId && !x.IsDeleted && x.Status == TradeOrderStatus.Filled, ct))
+            {
+                _dispatchStage = "house_routing_provider_liquidity";
+                var checkedWallet = await _wallets.SelectAsync("Payout", payout.Id, _remittanceProvider.ProviderName,
+                    payoutWalletCurrency, null, ProviderWalletResolver.Payout, payout.Attempts.Count > 0, ct);
+                if (checkedWallet != walletId)
+                    throw new InvalidOperationException("Linked house trade requires reconciliation before payout dispatch.");
+                await _liquidity.EnsureAvailableAsync(transfer.ProviderCode, transfer.DestinationCurrencyCode,
+                    transfer.DestinationAmount + routingPolicy.PayoutFeeAllowance, walletId, ct);
+                routedLiquidityChecked = true;
+            }
+        }
+
         var sanitizedRequest = JsonSerializer.Serialize(new
         {
             providerWalletId = walletId,
@@ -342,6 +391,14 @@ public class PayoutService : IPayoutService
                 await claim.CommitAsync(ct);
                 return ToDetailsDto(payout);
             }
+            _dispatchStage = "house_routing_fence";
+            if (routedLiquidityChecked && routingPolicy is not null && _houseReservations is not null)
+                await HouseSendDispatchFence.EnsureRoutedDispatchAllowedAsync(_db, _houseReservations,
+                    transfer.Id, payout.Id, walletId, _wallets.EnvironmentName, _wallets.ConnectionKey,
+                    routingPolicy.PayoutFeeAllowance, ct);
+            else
+                await HouseSendDispatchFence.EnsureNormalDispatchAllowedAsync(_db, transfer.Id, payout.Id, ct);
+            _dispatchStage = "claim_dispatch";
             attempt.ComplianceDailyLimitReservationId = capacity?.ReservationId;
             var observedStatus = transfer.Status;
             var claimed = await _db.Transfers.Where(x =>
@@ -676,6 +733,9 @@ public class PayoutService : IPayoutService
                     InvalidOperationException when ex.Message.StartsWith(
                         "A verified, active provider payout wallet is required", StringComparison.Ordinal)
                         => "PROVIDER_WALLET_NOT_READY",
+                    InvalidOperationException when ex.Message.StartsWith(
+                        "Linked house trade requires reconciliation", StringComparison.Ordinal)
+                        => "HOUSE_TRADE_RECONCILIATION_REQUIRED",
                     ProviderIntegrationException => "PROVIDER_REQUEST_FAILED",
                     DbUpdateException => "PAYOUT_STORAGE_FAILED",
                     _ => "PAYOUT_PRECHECK_OR_PROCESSING_FAILED"

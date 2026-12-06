@@ -323,6 +323,11 @@ public class NotificationQueueService : INotificationQueueService
             return "Open KorridorX to review this transfer update.";
         }
 
+        if (string.Equals(relatedEntityType, "MarketplaceTrade", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Open KorridorX Trade to review your settled execution.";
+        }
+
         var plain = Regex.Replace(body, "<[^>]+>", " ");
         plain = WebUtility.HtmlDecode(plain);
         plain = Regex.Replace(plain, @"\s+", " ").Trim();

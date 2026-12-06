@@ -10,6 +10,8 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using System.Text.Json;
 using KorridorX.Models.EmbeddedFinance;
+using KorridorX.Services.FinancialCore;
+using KorridorX.Services.Treasury;
 
 namespace KorridorX.Services.Payments;
 
@@ -31,6 +33,7 @@ public class PayoutStatusService : IPayoutStatusService
     private readonly IConsumerTransferFundingService _consumerFunding;
     private readonly AppDbContext? _db;
     private readonly IComplianceDailyLimitService _dailyLimits;
+    private readonly IFinancialReservationService? _houseReservations;
 
     public PayoutStatusService(
         ITransferStatusService transferStatusService,
@@ -45,11 +48,12 @@ public class PayoutStatusService : IPayoutStatusService
 
     public PayoutStatusService(AppDbContext db, ITransferStatusService transferStatusService,
         IBusinessFundingService businessFundingService, IConsumerTransferFundingService consumerFunding,
-        IComplianceDailyLimitService dailyLimits)
+        IComplianceDailyLimitService dailyLimits, IFinancialReservationService? houseReservations = null)
         : this(transferStatusService, businessFundingService, consumerFunding)
     {
         _db = db ?? throw new ArgumentNullException(nameof(db));
         _dailyLimits = dailyLimits ?? throw new ArgumentNullException(nameof(dailyLimits));
+        _houseReservations = houseReservations;
     }
 
     public bool CanTransition(PayoutStatus currentStatus, PayoutStatus newStatus)
@@ -70,6 +74,13 @@ public class PayoutStatusService : IPayoutStatusService
         PayoutAttempt? attempt = null)
     {
         ArgumentNullException.ThrowIfNull(payout);
+        if (_db is not null && payout.Purpose == PaymentOperationPurpose.Remittance && payout.TransferId is Guid transferId &&
+            newStatus is (PayoutStatus.Successful or PayoutStatus.Failed or PayoutStatus.Reversed))
+        {
+            var orderId = HouseSendOrderStagingService.OrderIdForTransfer(transferId);
+            if (_db.TradeOrders.IgnoreQueryFilters().AsNoTracking().Any(x => x.Id == orderId))
+                throw new InvalidOperationException("Linked house payouts require the asynchronous settlement path.");
+        }
         if (_dailyLimits.IsEnabled || attempt?.ComplianceDailyLimitReservationId is not null ||
             payout.Attempts.Any(x => x.ComplianceDailyLimitReservationId is not null) ||
             _db is not null && _db.PayoutAttempts.IgnoreQueryFilters().AsNoTracking().Any(x => x.PayoutId == payout.Id && x.ComplianceDailyLimitReservationId != null))
@@ -190,6 +201,8 @@ public class PayoutStatusService : IPayoutStatusService
                     transfer.OperationalHoldReason = null;
                 }
                 changed = ApplyTransitionCore(payout, newStatus, context, attempt);
+                if (terminal && remittance && payout.TransferId is Guid houseTransferId)
+                    await ApplyHouseAccountingAsync(payout, houseTransferId, context, attempt, ct);
             }
 
             if (requiresReview)
@@ -222,6 +235,72 @@ public class PayoutStatusService : IPayoutStatusService
             RestoreSnapshot(snapshot);
             throw;
         }
+    }
+
+    // The existing transfer/payout locks are already held. Ordinary payouts are
+    // unchanged. If a linked house trade exists, preserve the authoritative
+    // customer outcome, then join its transaction for verified accounting.
+    // An accounting validation failure must not suppress the provider outcome
+    // or the customer refund. Roll back only the accounting sub-operation and
+    // retain a durable operations hold and audit for treasury reconciliation.
+    private async Task ApplyHouseAccountingAsync(Payout payout, Guid transferId,
+        PayoutStatusTransitionContext context, PayoutAttempt? attempt, CancellationToken ct)
+    {
+        var orderId = HouseSendOrderStagingService.OrderIdForTransfer(transferId);
+        if (!await _db!.TradeOrders.IgnoreQueryFilters().AsNoTracking().AnyAsync(x => x.Id == orderId, ct)) return;
+        // Save the status, exact attempt and customer wallet postings first,
+        // still inside the caller's transaction. No external submission here.
+        await _db.SaveChangesAsync(ct);
+        var active = _db.Database.CurrentTransaction!;
+        var savepoint = "house_accounting_" + Guid.NewGuid().ToString("N");
+        var snapshot = _db.ChangeTracker.Entries().Select(entry => new TrackedSnapshot(entry.Entity,
+            entry.State, entry.CurrentValues.Clone(), entry.OriginalValues.Clone())).ToList();
+        var outcome = "UnverifiedProviderOutcome";
+        if (context.IsAuthoritativeProviderOutcome && attempt is not null && _houseReservations is not null &&
+            attempt.PayoutId == payout.Id && !string.IsNullOrWhiteSpace(payout.ProviderPayoutId) &&
+            string.Equals(attempt.ProviderResponseId, payout.ProviderPayoutId, StringComparison.Ordinal) &&
+            await _db.PayoutAttempts.IgnoreQueryFilters().AsNoTracking().AnyAsync(x => x.Id == attempt.Id &&
+                x.PayoutId == payout.Id && !x.IsDeleted, ct))
+        {
+            await active.CreateSavepointAsync(savepoint, ct);
+            try
+            {
+                var recovery = await HouseSendTreasuryAccountingService.RecoverInTransactionAsync(
+                    _db, _houseReservations, transferId, payout.Id, ct);
+                outcome = recovery.Outcome;
+                await active.ReleaseSavepointAsync(savepoint, ct);
+            }
+            catch (InvalidOperationException)
+            {
+                await active.RollbackToSavepointAsync(savepoint, CancellationToken.None);
+                RestoreSnapshot(snapshot);
+                await active.ReleaseSavepointAsync(savepoint, ct);
+                outcome = "HouseAccountingValidationReview";
+            }
+        }
+        if (outcome is "NoExchangeExposure" or "PrincipalPostedResidualHeld" or "PrincipalAlreadyPostedResidualHeld") return;
+        // Includes partial/failed/reversed orders, insufficient compensation
+        // funds, missing evidence and destination-return review. Never claim
+        // provider cash has returned or authorize another payout.
+        if (payout.Transfer is { } transfer)
+        {
+            if (!transfer.IsOperationalHold)
+            {
+                transfer.IsOperationalHold = true;
+                transfer.OperationalHoldReason = "Linked house trade requires treasury reconciliation before further money movement.";
+            }
+        }
+        var id = payout.Id.ToString("D");
+        var metadata = JsonSerializer.Serialize(new { Outcome = outcome, TransferId = transferId });
+        if (!await _db.AuditLogs.AsNoTracking().AnyAsync(x => x.Category == "Treasury" &&
+            x.Action == "HOUSE_SEND_ACCOUNTING_REVIEW" && x.EntityName == nameof(Payout) && x.EntityId == id &&
+            x.MetadataJson == metadata, ct))
+            _db.AuditLogs.Add(new AuditLog
+            {
+                UserId = context.ChangedByUserId, Category = "Treasury", Action = "HOUSE_SEND_ACCOUNTING_REVIEW",
+                EntityName = nameof(Payout), EntityId = id, MetadataJson = metadata
+            });
+        await _db.SaveChangesAsync(ct);
     }
 
     private async Task LockCapacityContextAsync(Payout payout, PayoutAttempt? attempt, CancellationToken ct)

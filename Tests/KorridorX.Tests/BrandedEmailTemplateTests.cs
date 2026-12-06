@@ -26,6 +26,39 @@ public sealed class BrandedEmailTemplateTests
         Assert.DoesNotContain("<p>", result.PlainText);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Confirmation_email_has_only_the_dedicated_confirmation_action(bool mobile)
+    {
+        const string url = "https://app.staging.korridorx.com";
+        var userId = Guid.NewGuid();
+        var message = mobile
+            ? AccountSecurityEmailFactory.CreateMobileEmailConfirmation(url, userId, "example-token", "Kay")
+            : AccountSecurityEmailFactory.CreateEmailConfirmation(url, userId, "example-token", "Kay");
+        var result = BrandedEmailTemplate.Render(message.Subject, message.Body, url, includeAppAction: false);
+        var link = url + "/auth/confirm-email#userId=" + userId + "&token=example-token" +
+            (mobile ? "&client=mobile" : "");
+        var hrefs = System.Text.RegularExpressions.Regex.Matches(result.Html, "href=\"([^\"]+)\"")
+            .Cast<System.Text.RegularExpressions.Match>()
+            .Select(match => System.Net.WebUtility.HtmlDecode(match.Groups[1].Value)).ToArray();
+        Assert.Equal(2, hrefs.Count(href => href == link));
+        Assert.DoesNotContain(">Open KorridorX</a>", result.Html);
+        Assert.DoesNotContain("\n\nOpen KorridorX: ", result.PlainText);
+        Assert.Contains("\n" + link + "\n", result.PlainText.Replace("\r\n", "\n"));
+        Assert.DoesNotContain(link + " (" + link + ")", result.PlainText);
+        Assert.Contains("single-use and expires", result.PlainText);
+    }
+
+    [Fact]
+    public void Ordinary_notification_retains_the_generic_app_action()
+    {
+        const string url = "https://app.staging.korridorx.com";
+        var result = BrandedEmailTemplate.Render("Wallet updated", "Your wallet is ready.", url);
+        Assert.Contains(">Open KorridorX</a>", result.Html);
+        Assert.Contains("Open KorridorX: " + url, result.PlainText);
+    }
+
     [Fact]
     public void Verification_codes_are_preserved_and_mockup_sample_details_are_not_published()
     {

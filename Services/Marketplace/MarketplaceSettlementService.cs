@@ -1,9 +1,13 @@
 using System.Data;
+using System.Globalization;
+using System.Text.Encodings.Web;
 using KorridorX.Data;
 using KorridorX.Models.Enums;
 using KorridorX.Models.FinancialCore;
 using KorridorX.Models.Marketplace;
 using Microsoft.EntityFrameworkCore;
+using KorridorX.Services.Notifications;
+using KorridorX.Services.Treasury;
 
 namespace KorridorX.Services.Marketplace;
 
@@ -11,10 +15,12 @@ public class MarketplaceSettlementService : IMarketplaceSettlementService
 {
     private const string IdempotencyScope = "MarketplaceSettlement";
     private readonly AppDbContext _db;
+    private readonly INotificationQueueService _notifications;
 
-    public MarketplaceSettlementService(AppDbContext db)
+    public MarketplaceSettlementService(AppDbContext db, INotificationQueueService notifications)
     {
         _db = db;
+        _notifications = notifications;
     }
 
     public async Task SettleMatchAsync(Guid tradeMatchId, CancellationToken ct = default)
@@ -159,21 +165,24 @@ public class MarketplaceSettlementService : IMarketplaceSettlementService
                 "QUOTE",
                 now);
 
-            ReleaseClosedOrderExcess(
+            await HouseSendTreasuryAccountingService.StageFillProceedsAsync(
+                _db, sellOrder, sellReservation, sellerQuote, match, ct);
+
+            await ReleaseClosedOrderExcessAsync(
                 sellOrder,
                 sellReservation,
                 sellerBase,
                 trade,
                 match,
-                now);
+                now, ct);
 
-            ReleaseClosedOrderExcess(
+            await ReleaseClosedOrderExcessAsync(
                 buyOrder,
                 buyReservation,
                 buyerQuote,
                 trade,
                 match,
-                now);
+                now, ct);
 
             trade.BaseLedgerTransactionId = baseLedger.Id;
             trade.BaseLedgerTransaction = baseLedger;
@@ -188,6 +197,10 @@ public class MarketplaceSettlementService : IMarketplaceSettlementService
             match.LastUpdatedAt = now;
 
             _db.Trades.Add(trade);
+            // Durable email/inbox and optional push intents share the ledger transaction.
+            // A failed save rolls back both; completed-match replay returns before staging.
+            await StageSettlementNoticeAsync(buyOrder, trade, pair, ct);
+            await StageSettlementNoticeAsync(sellOrder, trade, pair, ct);
             await _db.SaveChangesAsync(ct);
             await tx.CommitAsync(ct);
         }
@@ -196,6 +209,40 @@ public class MarketplaceSettlementService : IMarketplaceSettlementService
             await tx.RollbackAsync(ct);
             throw;
         }
+    }
+
+    private async Task StageSettlementNoticeAsync(
+        TradeOrder order, Trade trade, MarketplacePair pair, CancellationToken ct)
+    {
+        Guid? userId = order.OwnerType switch
+        {
+            FinancialAccountOwnerType.User => order.OwnerId,
+            FinancialAccountOwnerType.Business => await _db.BusinessProfiles.AsNoTracking()
+                .Where(x => x.Id == order.OwnerId && !x.IsDeleted)
+                .Select(x => (Guid?)x.OwnerUserId).SingleOrDefaultAsync(ct),
+            _ => null
+        };
+        // Internal treasury/house accounts have no customer notification recipient.
+        if (!userId.HasValue || userId.Value == Guid.Empty) return;
+
+        static string E(string value) => HtmlEncoder.Default.Encode(value);
+        static string M(decimal value) => value.ToString("#,0.00##########################", CultureInfo.InvariantCulture);
+        var isBuy = order.Side == TradeOrderSide.Buy;
+        var soldAsset = isBuy ? pair.QuoteAssetCode : pair.BaseAssetCode;
+        var receivedAsset = isBuy ? pair.BaseAssetCode : pair.QuoteAssetCode;
+        var sold = isBuy ? trade.QuoteQuantity : trade.BaseQuantity;
+        var received = isBuy ? trade.BaseQuantity : trade.QuoteQuantity;
+        // This is a receipt for this execution, not a claim that the entire order is settled.
+        var subject = "Your KorridorX trade has settled";
+        var body = "<p>A marketplace execution has settled successfully in your KorridorX wallets.</p>" +
+            $"<p><strong>Received: {E(receivedAsset)} {M(received)}</strong></p>" +
+            $"<p>Sold: {E(soldAsset)} {M(sold)}</p>" +
+            $"<p>Execution rate: {E(pair.QuoteAssetCode)} {M(trade.Price)} per {E(pair.BaseAssetCode)}</p>" +
+            $"<p>Order reference: {E(order.Reference)}</p>" +
+            $"<p>Trade reference: {E(trade.Reference)}</p>" +
+            $"<p>Unmatched order quantity at settlement: {E(pair.BaseAssetCode)} {M(order.RemainingQuantity)}</p>" +
+            "<p>This confirmation covers this execution only. Open Trade in KorridorX to see the full order and settlement timeline.</p>";
+        await _notifications.QueueUserAsync(userId.Value, subject, body, "MarketplaceTrade", trade.Id, ct);
     }
 
     private LedgerTransaction CaptureReservedAssetToAccount(
@@ -308,13 +355,14 @@ public class MarketplaceSettlementService : IMarketplaceSettlementService
         return ledger;
     }
 
-    private void ReleaseClosedOrderExcess(
+    private async Task ReleaseClosedOrderExcessAsync(
         TradeOrder order,
         FinancialReservation reservation,
         FinancialAccount account,
         Trade trade,
         TradeMatch match,
-        DateTime now)
+        DateTime now,
+        CancellationToken ct)
     {
         if (order.Status != TradeOrderStatus.Filled ||
             reservation.Status != FinancialReservationStatus.Active)
@@ -322,11 +370,23 @@ public class MarketplaceSettlementService : IMarketplaceSettlementService
             return;
         }
 
+        var otherPending = _db.TradeMatches.AsNoTracking().Where(x =>
+            x.Id != match.Id && !x.IsDeleted &&
+            (x.Status == TradeMatchStatus.Matched || x.Status == TradeMatchStatus.SettlementPending));
+        var obligation = order.Side == TradeOrderSide.Buy
+            ? await otherPending.Where(x => x.BuyOrderId == order.Id)
+                .SumAsync(x => (decimal?)x.QuoteQuantity, ct) ?? 0m
+            : await otherPending.Where(x => x.SellOrderId == order.Id)
+                .SumAsync(x => (decimal?)x.BaseQuantity, ct) ?? 0m;
+
+        // Filled describes order quantity, not settlement completion. Keep
+        // enough reserved to settle every other durable match on this order.
         var remaining = reservation.Amount - reservation.CapturedAmount - reservation.ReleasedAmount;
+        if (remaining < obligation)
+            throw new InvalidOperationException("Marketplace reservation is below outstanding match obligations.");
+        remaining -= obligation;
         if (remaining <= 0m)
-        {
             return;
-        }
 
         if (account.HeldBalance < remaining)
         {

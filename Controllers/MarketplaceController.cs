@@ -87,6 +87,27 @@ public class MarketplaceController : ControllerBase
         return Ok(ApiResponses.Ok(result, "Marketplace order retrieved successfully."));
     }
 
+    [HttpGet("orders/{orderId:guid}/detail")]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    public async Task<IActionResult> GetOrderDetail(Guid orderId, CancellationToken ct,
+        [FromQuery] int page = 1, [FromQuery] int pageSize = 20)
+    {
+        var result = await _orders.GetConsumerOrderDetailAsync(GetUserId(), orderId, page, pageSize, ct);
+        return result is null
+            ? NotFound(ApiResponses.Fail("Trade order not found.", "NOT_FOUND"))
+            : Ok(ApiResponses.Ok(result, "Marketplace order detail retrieved successfully."));
+    }
+
+    [HttpGet("orders/instant/{clientRequestId:guid}")]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    public async Task<IActionResult> GetInstantExecution(Guid clientRequestId, CancellationToken ct)
+    {
+        var result = await _orders.GetInstantExecutionAsync(GetUserId(), clientRequestId, ct);
+        return result is null
+            ? NotFound(ApiResponses.Fail("No committed immediate order found for this request.", "NOT_FOUND"))
+            : Ok(ApiResponses.Ok(result, "Immediate order execution retrieved successfully."));
+    }
+
     [HttpPost("orders/{orderId:guid}/cancel")]
     public async Task<IActionResult> CancelOrder(Guid orderId, CancellationToken ct)
     {

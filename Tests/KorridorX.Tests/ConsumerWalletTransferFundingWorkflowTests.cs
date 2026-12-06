@@ -1,3 +1,11 @@
+using KorridorX.Dtos.Marketplace;
+using KorridorX.Models.Fx;
+using KorridorX.Providers.Fx;
+using KorridorX.Services.FinancialCore;
+using KorridorX.Services.Marketplace;
+using KorridorX.Services.Treasury;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
 using System.Net;
 using System.Reflection;
 using KorridorX.Configuration;
@@ -666,6 +674,237 @@ public async Task Cancellation_is_blocked_once_payout_record_exists_and_hold_is_
         Assert.Equal(0m, unchangedWallet.HeldBalance);
         Assert.Equal(1, provider.Calls);
         Assert.Equal(1, await db.TransferDisputes.CountAsync(x => x.TransferId == setup.Transfer.Id));
+    }
+
+    [DatabaseIntegrationFact]
+    public async Task Automatic_house_routing_dispatches_once_and_posts_principal_with_safe_normal_fallback()
+    {
+        // This test runs alone in a fresh disposable database. Only provider boundaries
+        // are simulated; the dispatcher, matching, reservation and ledger services are real.
+        await using var scope = _fixture.Factory.Services.CreateAsyncScope();
+        var services = scope.ServiceProvider;
+        var db = services.GetRequiredService<AppDbContext>();
+        var reservations = services.GetRequiredService<IFinancialReservationService>();
+        var operations = services.GetRequiredService<IMarketplaceOperationsService>();
+        var pair = await operations.CreatePairAsync(new CreateMarketplacePairRequestDto(
+            "CAD", "NGN", 1m, 1000000m, 1m, 0.01m, MarketplacePairStatus.Active), null);
+        using var buyerClient = _fixture.CreateClient();
+        var (buyer, _) = await buyerClient.RegisterConfirmAndLoginAsync(_fixture.Factory.Services,
+            new RegisterRequestDto("Market", "Buyer", $"route-buyer-{Guid.NewGuid():N}@example.test",
+                "ReleaseCandidate!123", "+12145550101", "CA", UserType.Consumer));
+        var buyerProfile = await db.CustomerProfiles.SingleAsync(x => x.UserId == buyer.UserId);
+        buyerProfile.KycStatus = KycStatus.Approved;
+        buyerProfile.KycApprovedAt = DateTime.UtcNow;
+        FinancialAccount BuyerWallet(string asset, decimal balance) => new()
+        {
+            OwnerType = FinancialAccountOwnerType.User, OwnerId = buyer.UserId,
+            AccountCode = $"ROUTE-{asset}-{Guid.NewGuid():N}", AssetCode = asset,
+            AccountType = FinancialAccountType.Customer, Status = FinancialAccountStatus.Active,
+            SettledBalance = balance, AvailableBalance = balance
+        };
+        var buyerBase = BuyerWallet("CAD", 0m);
+        var buyerQuote = BuyerWallet("NGN", 20000m);
+        var houseSource = HouseAccountProvisioningRules.CreateZeroBalanceAccount("CAD", buyer.UserId);
+        var houseDestination = HouseAccountProvisioningRules.CreateZeroBalanceAccount("NGN", buyer.UserId);
+        houseSource.SettledBalance = houseSource.AvailableBalance = 30m;
+        db.FinancialAccounts.AddRange(buyerBase, buyerQuote, houseSource, houseDestination);
+        var rate = new RoutingRateDouble { Rate = 1100m };
+        db.FxProviderRateConfigurations.Add(new FxProviderRateConfiguration
+        {
+            MarketplacePairId = pair.Id, SourceCurrencyCode = "CAD", DestinationCurrencyCode = "NGN",
+            ProviderCode = "Blaaiz", ProviderRateId = "routing-test-rate", IsActive = true,
+            ActivatedConnectionKey = rate.ConnectionKey, ScheduleMode = "Disabled"
+        });
+        await db.SaveChangesAsync();
+        var bid = await services.GetRequiredService<IMarketplaceOrderService>().CreateOrderAsync(buyer.UserId,
+            new CreateTradeOrderRequestDto(pair.Id, TradeOrderSide.Buy, TradeOrderType.Limit,
+                10m, 1400m, TradeOrderTimeInForce.GoodTillCancelled));
+        db.ChangeTracker.Clear();
+        var options = Options.Create(new BlaaizOptions { IsEnabled = true,
+            BaseUrl = "https://blaaiz.example.test", ClientId = "route-dispatch-fixture" });
+        var environment = new DestinationEnvironment("RouteDispatchTest");
+        var resolver = new ProviderWalletResolver(db, options, environment);
+        var wallet = new ProviderWalletConfiguration { ProviderCode = "BLAAIZ", Environment = environment.EnvironmentName,
+            ProviderWalletId = "route-test-wallet", AssetCode = "NGN", NetworkCode = "", DisplayName = "Route fixture",
+            IsActive = true, PayoutEnabled = true, VerifiedAt = DateTime.UtcNow, VerifiedConnectionKey = resolver.ConnectionKey };
+        db.ProviderWalletConfigurations.Add(wallet);
+        await db.SaveChangesAsync();
+        var channels = new PaymentChannelService(db, resolver, options, new CollectionPaymentMethodPolicy());
+        await channels.SaveAsync(null, Guid.NewGuid(), new(null, wallet.Id, "NGN", "NG",
+            PaymentChannelDirection.Withdrawal, "bank-payout", "Route fixture", "", true, false, true,
+            PaymentChannelStatus.Active, 10, 0m, null, "Isolated routing test."), default);
+        var liquidity = new RoutingLiquidityDouble(wallet.ProviderWalletId);
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["HouseSendRouting:Enabled"] = "true", ["MarketplaceMaintenance:Enabled"] = "true",
+            ["HouseSendRouting:Environment"] = environment.EnvironmentName,
+            ["HouseSendRouting:SourceCurrency"] = "CAD", ["HouseSendRouting:DestinationCurrency"] = "NGN",
+            ["HouseSendRouting:MaximumSourceAmount"] = "10", ["HouseSendRouting:EstimatedAdditionalCost"] = "50",
+            ["HouseSendRouting:MinimumBenefit"] = "100", ["HouseSendRouting:PayoutFeeAllowance"] = "25"
+        }).Build();
+        var router = new HouseSendDispatchRouter(new RoutingTestScopes(
+            services.GetRequiredService<IServiceScopeFactory>(), rate, liquidity), config);
+        var remittance = DispatchProxy.Create<IRemittanceProvider, DestinationProviderProxy>();
+        var provider = (DestinationProviderProxy)(object)remittance;
+        var dispatcher = new PayoutService(db, services.GetRequiredService<IReferenceGenerator>(),
+            services.GetRequiredService<IPayoutStatusService>(), remittance, new DestinationCompliance(),
+            services.GetRequiredService<ITransferStatusService>(), services.GetRequiredService<IBusinessFundingService>(),
+            services.GetRequiredService<ITransferRiskService>(), services.GetRequiredService<IComplianceScreeningService>(),
+            services.GetRequiredService<IOutboundFundsRestrictionService>(), resolver, channels, liquidity,
+            services.GetRequiredService<IComplianceDailyLimitService>(), houseRouting: router, houseReservations: reservations);
+
+        async Task<TransferSetup> FundAsync()
+        {
+            using var client = _fixture.CreateClient();
+            var setup = await CreateTransferAsync(client, 500m, "CAD", "CA", 5m);
+            Assert.Equal(TransferStatus.PaymentReceived, setup.Transfer.Status);
+            Assert.Equal(5m, setup.Transfer.SourceAmount);
+            Assert.Equal(5375m, setup.Transfer.DestinationAmount);
+            db.ChangeTracker.Clear();
+            return setup;
+        }
+        async Task CheckCompletedAsync(TransferSetup setup, int expectedCalls)
+        {
+            await dispatcher.DispatchForTransferAsync(setup.Transfer.Id, "System", setup.UserId);
+            await dispatcher.DispatchForTransferAsync(setup.Transfer.Id, "System", setup.UserId);
+            Assert.Equal(expectedCalls, provider.Calls);
+            var request = Assert.IsType<RemittancePayoutRequest>(provider.Request);
+            Assert.Equal(setup.Transfer.DestinationAmount, request.DestinationAmount);
+            Assert.Equal(wallet.ProviderWalletId, request.WalletId);
+            Assert.Equal("NGN", request.SourceCurrencyCode);
+            Assert.Equal("NGN", request.DestinationCurrencyCode);
+            db.ChangeTracker.Clear();
+            var transfer = await db.Transfers.AsNoTracking().SingleAsync(x => x.Id == setup.Transfer.Id);
+            Assert.Equal(TransferStatus.Completed, transfer.Status);
+            Assert.False(transfer.IsOperationalHold);
+            Assert.Equal(setup.Transfer.CustomerRate, transfer.CustomerRate);
+            Assert.Equal(setup.Transfer.DestinationAmount, transfer.DestinationAmount);
+            Assert.Equal(setup.Transfer.TotalPayableAmount, transfer.TotalPayableAmount);
+            var payout = await db.Payouts.AsNoTracking().SingleAsync(x => x.TransferId == transfer.Id);
+            Assert.Equal(PayoutStatus.Successful, payout.Status);
+            Assert.Equal(request.PayoutId, payout.Id);
+            Assert.Equal(1, await db.PayoutAttempts.CountAsync(x => x.PayoutId == payout.Id));
+            var customerHold = await db.FinancialReservations.AsNoTracking().SingleAsync(x =>
+                x.RelatedEntityType == "Transfer" && x.RelatedEntityId == transfer.Id && !x.IsDeleted);
+            Assert.Equal(FinancialReservationStatus.Captured, customerHold.Status);
+            Assert.Equal(setup.Transfer.TotalPayableAmount, customerHold.CapturedAmount);
+            var customerWallet = await db.FinancialAccounts.AsNoTracking().SingleAsync(x => x.Id == setup.WalletId);
+            Assert.Equal(500m - setup.Transfer.TotalPayableAmount, customerWallet.SettledBalance);
+            Assert.Equal(customerWallet.SettledBalance, customerWallet.AvailableBalance);
+            Assert.Equal(0m, customerWallet.HeldBalance);
+        }
+        var routed = await FundAsync();
+        await CheckCompletedAsync(routed, 1);
+        var routedId = HouseSendOrderStagingService.OrderIdForTransfer(routed.Transfer.Id);
+        var routedOrder = await db.TradeOrders.AsNoTracking().SingleAsync(x => x.Id == routedId);
+        Assert.Equal(TradeOrderStatus.Filled, routedOrder.Status);
+        Assert.Equal(5m, routedOrder.FilledQuantity);
+        var recovery = await HouseSendOrderRecoveryService.InspectAsync(db, routed.Transfer.Id);
+        Assert.Equal("FullySettled", recovery.Outcome);
+        Assert.Equal(7000m, recovery.SettledQuote);
+        Assert.Equal(1, rate.Calls);
+        Assert.Contains(5400m, liquidity.RequiredAmounts);
+        var routedPayoutId = await db.Payouts.Where(x => x.TransferId == routed.Transfer.Id).Select(x => x.Id).SingleAsync();
+        var houseHold = await db.FinancialReservations.AsNoTracking().SingleAsync(x =>
+            x.RelatedEntityType == "HouseSendPayoutAccounting" && x.RelatedEntityId == routedPayoutId);
+        Assert.Equal(7000m, houseHold.Amount);
+        Assert.Equal(routed.Transfer.DestinationAmount, houseHold.CapturedAmount);
+        Assert.Equal(1625m, houseHold.RemainingAmount);
+        Assert.Equal(0m, houseHold.ReleasedAmount);
+        Assert.Single(await db.LedgerTransactions.AsNoTracking().Where(x =>
+            x.IdempotencyScope == "HouseSendPrincipalReplenishment:v1" &&
+            x.IdempotencyKey == routed.Transfer.Id.ToString("N") && x.Amount == 5m && x.ReversedAt == null).ToListAsync());
+        var sourceAfter = await db.FinancialAccounts.AsNoTracking().SingleAsync(x => x.Id == houseSource.Id);
+        var destinationAfter = await db.FinancialAccounts.AsNoTracking().SingleAsync(x => x.Id == houseDestination.Id);
+        Assert.Equal(30m, sourceAfter.AvailableBalance); Assert.Equal(30m, sourceAfter.SettledBalance);
+        Assert.Equal(0m, sourceAfter.HeldBalance);
+        Assert.Equal(1625m, destinationAfter.HeldBalance); Assert.Equal(0m, destinationAfter.AvailableBalance);
+        Assert.Equal(1625m, destinationAfter.SettledBalance);
+        Assert.Equal(5m, (await db.TradeOrders.AsNoTracking().SingleAsync(x => x.Id == bid.Id)).RemainingQuantity);
+        Assert.Equal(5m, (await db.FinancialAccounts.AsNoTracking().SingleAsync(x => x.Id == buyerBase.Id)).AvailableBalance);
+
+        // An explicit switch-off must preserve ordinary Send and not consume remaining liquidity.
+        config["HouseSendRouting:Enabled"] = "false";
+        var disabled = await FundAsync();
+        await CheckCompletedAsync(disabled, 2);
+        Assert.Equal(1, rate.Calls);
+        Assert.False(await db.TradeOrders.IgnoreQueryFilters().AnyAsync(x => x.Id == HouseSendOrderStagingService.OrderIdForTransfer(disabled.Transfer.Id)));
+        // Saved prices still look favourable, but a better current provider benchmark rejects the trade.
+        config["HouseSendRouting:Enabled"] = "true";
+        rate.Rate = 1600m;
+        var unfavourable = await FundAsync();
+        await CheckCompletedAsync(unfavourable, 3);
+        Assert.Equal(2, rate.Calls);
+        Assert.False(await db.TradeOrders.IgnoreQueryFilters().AnyAsync(x => x.Id == HouseSendOrderStagingService.OrderIdForTransfer(unfavourable.Transfer.Id)));
+        Assert.Equal(5m, (await db.TradeOrders.AsNoTracking().SingleAsync(x => x.Id == bid.Id)).RemainingQuantity);
+        Assert.Equal(30m, (await db.FinancialAccounts.AsNoTracking().SingleAsync(x => x.Id == houseSource.Id)).AvailableBalance);
+        Assert.Equal(1625m, (await db.FinancialAccounts.AsNoTracking().SingleAsync(x => x.Id == houseDestination.Id)).HeldBalance);
+        Assert.Single(await db.LedgerTransactions.AsNoTracking().Where(x => x.IdempotencyScope == "HouseSendPrincipalReplenishment:v1").ToListAsync());
+    }
+
+    private sealed class RoutingRateDouble : IFxRateProvider
+    {
+        public string ProviderCode => "Blaaiz";
+        public string ConnectionKey => "routing-test-connection";
+        public bool IsAvailable => true;
+        public decimal Rate { get; set; }
+        public int Calls { get; private set; }
+        public Task<FxProviderRate> GetRateAsync(string sourceCurrencyCode, string destinationCurrencyCode,
+            string? providerRateId = null, CancellationToken ct = default)
+        {
+            Calls++;
+            Assert.Equal("CAD", sourceCurrencyCode); Assert.Equal("NGN", destinationCurrencyCode);
+            Assert.Equal("routing-test-rate", providerRateId);
+            var now = DateTime.UtcNow;
+            return Task.FromResult(new FxProviderRate(sourceCurrencyCode, destinationCurrencyCode, Rate,
+                providerRateId!, now, now, now, ConnectionKey, Guid.NewGuid(), true, false));
+        }
+    }
+
+    private sealed class RoutingLiquidityDouble(string expectedWallet) : IProviderPayoutLiquidityService
+    {
+        public List<decimal> RequiredAmounts { get; } = new();
+        public Task EnsureAvailableAsync(string providerCode, string currencyCode, decimal requiredAmount,
+            string? preferredProviderWalletId = null, CancellationToken ct = default)
+        {
+            Assert.Equal("Blaaiz", providerCode); Assert.Equal("NGN", currencyCode);
+            Assert.Equal(expectedWallet, preferredProviderWalletId);
+            Assert.InRange(requiredAmount, 1m, 20000m);
+            RequiredAmounts.Add(requiredAmount);
+            return Task.CompletedTask;
+        }
+    }
+
+    // Each router invocation uses a real fresh application scope for financial services.
+    // Only the coordinator's two external-provider dependencies are replaced.
+    private sealed class RoutingTestScopes(IServiceScopeFactory inner, IFxRateProvider rate,
+        IProviderPayoutLiquidityService liquidity) : IServiceScopeFactory
+    {
+        public IServiceScope CreateScope() => new RoutingTestScope(inner.CreateScope(), rate, liquidity);
+    }
+    private sealed class RoutingTestScope(IServiceScope inner, IFxRateProvider rate,
+        IProviderPayoutLiquidityService liquidity) : IServiceScope, IServiceProvider, IAsyncDisposable
+    {
+        public IServiceProvider ServiceProvider => this;
+        public object? GetService(Type serviceType)
+        {
+            var services = inner.ServiceProvider;
+            if (serviceType != typeof(HouseSendRoutingCoordinator))
+                throw new NotSupportedException("Unexpected routing fixture service.");
+            var db = services.GetRequiredService<AppDbContext>();
+            return new HouseSendRoutingCoordinator(db,
+                new HouseSendExecutionAssessmentService(db, new[] { rate }, liquidity),
+                services.GetRequiredService<IFinancialReservationService>(),
+                services.GetRequiredService<IMarketplaceMatchingEngine>(),
+                services.GetRequiredService<IMarketplaceOrderService>(),
+                NullLogger<HouseSendRoutingCoordinator>.Instance);
+        }
+        public void Dispose() => inner.Dispose();
+        public async ValueTask DisposeAsync()
+        {
+            if (inner is IAsyncDisposable disposable) await disposable.DisposeAsync();
+            else inner.Dispose();
+        }
     }
 
     public class DestinationProviderProxy : DispatchProxy
