@@ -82,6 +82,16 @@ services:
       Signa__ReconciliationBatchSize: ${SIGNA_RECONCILIATION_BATCH_SIZE:-25}
       Signa__ReconciliationMinimumAgeSeconds: ${SIGNA_RECONCILIATION_MINIMUM_AGE_SECONDS:-30}
       BusinessOwnerSigna__IsEnabled: ${BUSINESS_OWNER_SIGNA_ENABLED:-false}
+      # Staging-only marketplace recovery and opt-in Send routing.
+      MarketplaceMaintenance__Enabled: "${MARKETPLACE_MAINTENANCE_ENABLED:-false}"
+      HouseSendRouting__Enabled: "${HOUSE_SEND_ROUTING_ENABLED:-false}"
+      HouseSendRouting__Environment: "${HOUSE_SEND_ROUTING_ENVIRONMENT:-}"
+      HouseSendRouting__SourceCurrency: "${HOUSE_SEND_ROUTING_SOURCE_CURRENCY:-}"
+      HouseSendRouting__DestinationCurrency: "${HOUSE_SEND_ROUTING_DESTINATION_CURRENCY:-}"
+      HouseSendRouting__MaximumSourceAmount: "${HOUSE_SEND_ROUTING_MAXIMUM_SOURCE_AMOUNT:-}"
+      HouseSendRouting__EstimatedAdditionalCost: "${HOUSE_SEND_ROUTING_ESTIMATED_ADDITIONAL_COST:-}"
+      HouseSendRouting__MinimumBenefit: "${HOUSE_SEND_ROUTING_MINIMUM_BENEFIT:-}"
+      HouseSendRouting__PayoutFeeAllowance: "${HOUSE_SEND_ROUTING_PAYOUT_FEE_ALLOWANCE:-}"
       ComplianceDailyLimits__IsEnabled: ${COMPLIANCE_DAILY_LIMITS_ENABLED:-false}
       ComplianceDailyLimits__MaxFxAgeSeconds: ${COMPLIANCE_DAILY_LIMITS_MAX_FX_AGE_SECONDS:-60}
       ComplianceScreening__IsEnabled: ${COMPLIANCE_SCREENING_ENABLED:-false}
